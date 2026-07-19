@@ -15,6 +15,7 @@ import {
   isToolName,
   isToolResultCard,
   isWriteTool,
+  applyOutputModeToCard,
   outputModeAppToolRequest,
   payloadText,
   summaryOutputMode,
@@ -65,7 +66,7 @@ async function boot(): Promise<void> {
   render();
 
   app = new App(
-    { name: "devspace-tool-cards", version: "1.1.0-fork.2" },
+    { name: "devspace-tool-cards", version: "1.1.0-fork.3" },
     {},
   );
 
@@ -388,7 +389,40 @@ async function setOutputModeFromCard(
     const result = await app.callServerTool(
       outputModeAppToolRequest(mode),
     );
-    handleToolResult(result);
+    const structured = getStructuredContent<{
+      mode?: unknown;
+      source?: unknown;
+      result?: unknown;
+      inlineOutputCharacters?: unknown;
+      hardInlineOutputCharacters?: unknown;
+    }>(result);
+    if (result.isError) {
+      throw new Error(
+        typeof structured?.result === "string"
+          ? structured.result
+          : "DevSpace rejected the output-mode change.",
+      );
+    }
+    if (structured?.mode !== mode || !card) {
+      throw new Error("DevSpace returned an invalid output-mode result.");
+    }
+
+    card = applyOutputModeToCard(card, mode, {
+      source:
+        typeof structured.source === "string"
+          ? structured.source
+          : "persistent",
+      inlineOutputCharacters:
+        typeof structured.inlineOutputCharacters === "number"
+          ? structured.inlineOutputCharacters
+          : undefined,
+      hardInlineOutputCharacters:
+        typeof structured.hardInlineOutputCharacters === "number"
+          ? structured.hardInlineOutputCharacters
+          : undefined,
+    });
+    errorMessage = null;
+    render();
   } catch (toolError) {
     errorMessage = toolError instanceof Error
       ? toolError.message

@@ -145,10 +145,12 @@ cross-workspace IDs fail explicitly.
 
 Every workspace card is expandable, even when the project has no AGENTS files or skills.
 The expanded workspace card displays **Auto**, **Full**, **Preview**, and **Metadata**
-buttons and visibly identifies the active mode. Card buttons call the app-visible
-`set_output_mode` action directly. This remains separate from the model-facing frozen
-five-tool snapshot: conversational mode changes still use the virtual `write` route when
-the model cannot see the dedicated action.
+buttons and visibly identifies the active mode. Card buttons call the app-only
+`set_output_mode_ui` action. That action deliberately has no `resourceUri`, so a click
+updates the existing card in place instead of asking the host to mount a second widget.
+This remains separate from the model-facing frozen five-tool snapshot: conversational
+mode changes still use the virtual `write` route when the model cannot see the dedicated
+action.
 
 Dedicated `get_output_mode` and `set_output_mode` results use the same settings card in
 both `full` and `changes` widget modes. Output widgets receive a bounded preview even in

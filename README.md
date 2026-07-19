@@ -170,8 +170,9 @@ before executing the command.
 
 The expandable workspace card provides **Auto**, **Full**, **Preview**, and
 **Metadata** buttons even when the model does not expose dedicated setting
-actions. The card calls the app-visible `set_output_mode` action; conversational
-five-tool fallback requests still use `read` and `write`. When DevSpace
+actions. Button clicks use the app-only `set_output_mode_ui` action, which has no
+widget resource and updates the existing card in place. Conversational five-tool
+fallback requests still use `read` and `write`. When DevSpace
 abbreviates a command result, it explicitly says whether the full output was
 preserved and provides an output reference. You can then ask
 ChatGPT to continue it without rerunning the command. See

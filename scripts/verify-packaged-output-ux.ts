@@ -131,6 +131,7 @@ try {
   assert.deepEqual(names, [
     "get_output_mode",
     "set_output_mode",
+    "set_output_mode_ui",
     "open_workspace",
     "read_output",
     "read",
@@ -151,12 +152,35 @@ try {
   ]);
   const setModeTool = listed.tools.find(
     (tool) => tool.name === "set_output_mode",
-  ) as { _meta?: { ui?: { visibility?: string[] } } } | undefined;
+  ) as {
+    _meta?: { ui?: { resourceUri?: string; visibility?: string[] } };
+  } | undefined;
+  const appSetModeTool = listed.tools.find(
+    (tool) => tool.name === "set_output_mode_ui",
+  ) as {
+    _meta?: { ui?: { resourceUri?: string; visibility?: string[] } };
+  } | undefined;
   const writeTool = listed.tools.find(
     (tool) => tool.name === "write",
   ) as { _meta?: { ui?: { visibility?: string[] } } } | undefined;
-  assert.deepEqual(setModeTool?._meta?.ui?.visibility, ["model", "app"]);
+  assert.deepEqual(setModeTool?._meta?.ui?.visibility, ["model"]);
+  assert.match(String(setModeTool?._meta?.ui?.resourceUri), /^ui:\/\//);
+  assert.deepEqual(appSetModeTool?._meta?.ui?.visibility, ["app"]);
+  assert.equal(appSetModeTool?._meta?.ui?.resourceUri, undefined);
   assert.deepEqual(writeTool?._meta?.ui?.visibility, ["model"]);
+
+  const appChanged = (await client.callTool({
+    name: "set_output_mode_ui",
+    arguments: { mode: "full" },
+  })) as ToolResult;
+  assert.equal(appChanged.structuredContent?.mode, "full");
+  assert.equal(appChanged._meta, undefined);
+  const appRestored = (await client.callTool({
+    name: "set_output_mode_ui",
+    arguments: { mode: "auto" },
+  })) as ToolResult;
+  assert.equal(appRestored.structuredContent?.mode, "auto");
+  assert.equal(appRestored._meta, undefined);
 
   const opened = (await client.callTool({
     name: "open_workspace",
@@ -266,7 +290,9 @@ try {
     bashInputs: Object.keys(bashSchema.properties ?? {}),
     fiveToolModeSwitchVerified: true,
     inheritedFullVerified: true,
-    appVisibleModeActionVerified: true,
+    modelSettingsVisibilityVerified: true,
+    appOnlyModeActionVerified: true,
+    noNestedModeResourceVerified: true,
     modelOnlyWriteVerified: true,
     oneCommandOverrideVerified: true,
     explicitFullCapVerified: true,

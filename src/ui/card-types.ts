@@ -140,13 +140,48 @@ export function payloadText(payload: ToolPayload | undefined): string {
 }
 
 export function outputModeAppToolRequest(mode: OutputModeName): {
-  name: "set_output_mode";
+  name: "set_output_mode_ui";
   arguments: { mode: OutputModeName };
 } {
   return {
-    name: "set_output_mode",
+    name: "set_output_mode_ui",
     arguments: { mode },
   };
+}
+
+export function applyOutputModeToCard(
+  card: ToolResultCard,
+  mode: OutputModeName,
+  details: {
+    source?: string;
+    inlineOutputCharacters?: number;
+    hardInlineOutputCharacters?: number;
+  } = {},
+): ToolResultCard {
+  const summary = { ...card.summary };
+  if (card.tool === "open_workspace") {
+    summary.outputMode = mode;
+  } else {
+    summary.mode = mode;
+  }
+  const nextCard: ToolResultCard = { ...card, summary };
+  if (isOutputModeTool(card.tool)) {
+    const status = [
+      `Current DevSpace output mode: ${mode}`,
+      `Source: ${details.source ?? "persistent"}`,
+      details.inlineOutputCharacters !== undefined
+        ? `Inline output characters: ${details.inlineOutputCharacters}`
+        : undefined,
+      details.hardInlineOutputCharacters !== undefined
+        ? `Hard inline output characters: ${details.hardInlineOutputCharacters}`
+        : undefined,
+    ].filter(Boolean).join("\n");
+    nextCard.payload = {
+      ...nextCard.payload,
+      content: [{ type: "text", text: status }],
+    };
+  }
+  return nextCard;
 }
 
 export function summaryOutputMode(
