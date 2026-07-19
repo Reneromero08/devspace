@@ -1,4 +1,7 @@
 export const DEFAULT_INLINE_OUTPUT_CHARACTERS = 12_000;
+export const DEFAULT_HARD_INLINE_OUTPUT_CHARACTERS = 500_000;
+
+export type OutputMode = "auto" | "full" | "preview" | "metadata";
 
 export interface OutputPreview {
   text: string;
@@ -9,8 +12,27 @@ export interface OutputPreview {
   truncated: boolean;
 }
 
+export interface OutputPresentation {
+  text: string;
+  preview: OutputPreview;
+  requestedMode: OutputMode;
+  appliedMode: "full" | "preview" | "metadata";
+  fullInlineRefused: boolean;
+  outputReceipt: string;
+}
+
+interface PresentOutputOptions {
+  mode?: OutputMode;
+  inlineLimit?: number;
+  hardInlineLimit?: number;
+  status?: string;
+  outputId?: string;
+  storedComplete?: boolean;
+  fullAvailable?: boolean;
+}
+
 const TRUNCATION_MARKER =
-  "\n... DevSpace inline preview truncated; narrow the command or read a smaller range to retrieve more ...\n";
+  "\n... DevSpace inline preview truncated; use read_output or narrow the request to retrieve more ...\n";
 
 function codePoints(value: string): string[] {
   return Array.from(value);
@@ -38,13 +60,18 @@ function takeTail(value: string, count: number): string {
   return characters.slice(Math.max(0, characters.length - count)).join("");
 }
 
+function positiveInteger(value: number, label: string): number {
+  if (!Number.isInteger(value) || value < 1) {
+    throw new Error(`${label} must be a positive integer.`);
+  }
+  return value;
+}
+
 export function createOutputPreview(
   value: string,
   maxCharacters = DEFAULT_INLINE_OUTPUT_CHARACTERS,
 ): OutputPreview {
-  if (!Number.isInteger(maxCharacters) || maxCharacters < 1) {
-    throw new Error("Inline output limit must be a positive integer.");
-  }
+  positiveInteger(maxCharacters, "Inline output limit");
 
   const originalCharacters = characterLength(value);
   const originalLines = lineCount(value);
@@ -92,23 +119,102 @@ export function createOutputPreview(
   };
 }
 
+export function presentOutput(
+  value: string,
+  options: PresentOutputOptions = {},
+): OutputPresentation {
+  const requestedMode = options.mode ?? "auto";
+  const inlineLimit = positiveInteger(
+    options.inlineLimit ?? DEFAULT_INLINE_OUTPUT_CHARACTERS,
+    "Inline output limit",
+  );
+  const hardInlineLimit = positiveInteger(
+    options.hardInlineLimit ?? DEFAULT_HARD_INLINE_OUTPUT_CHARACTERS,
+    "Hard inline output limit",
+  );
+  if (inlineLimit > hardInlineLimit) {
+    throw new Error("Inline output limit cannot exceed the hard inline output limit.");
+  }
+
+  const originalCharacters = characterLength(value);
+  let appliedMode: OutputPresentation["appliedMode"];
+  let fullInlineRefused = false;
+  let preview: OutputPreview;
+
+  if (requestedMode === "metadata") {
+    preview = createOutputPreview(value, Math.min(inlineLimit, originalCharacters || 1));
+    appliedMode = "metadata";
+  } else if (requestedMode === "full") {
+    if (options.fullAvailable === false) {
+      preview = createOutputPreview(value, inlineLimit);
+      appliedMode = "preview";
+      fullInlineRefused = true;
+    } else if (originalCharacters <= hardInlineLimit) {
+      preview = createOutputPreview(value, Math.max(1, originalCharacters));
+      appliedMode = "full";
+    } else {
+      preview = createOutputPreview(value, inlineLimit);
+      appliedMode = "preview";
+      fullInlineRefused = true;
+    }
+  } else if (requestedMode === "preview") {
+    preview = createOutputPreview(value, inlineLimit);
+    appliedMode = preview.truncated ? "preview" : "full";
+  } else {
+    preview = createOutputPreview(value, inlineLimit);
+    appliedMode = preview.truncated ? "preview" : "full";
+  }
+
+  const outputReceipt = outputReceiptText(preview, options.status, {
+    outputId: options.outputId,
+    storedComplete: options.storedComplete,
+    fullInlineRefused,
+  });
+  const text = appliedMode === "metadata"
+    ? outputReceipt
+    : [preview.text, options.status].filter(Boolean).join("\n");
+
+  return {
+    text,
+    preview,
+    requestedMode,
+    appliedMode,
+    fullInlineRefused,
+    outputReceipt,
+  };
+}
+
 export function outputReceiptText(
   preview: OutputPreview,
   status?: string,
+  options: {
+    outputId?: string;
+    storedComplete?: boolean;
+    fullInlineRefused?: boolean;
+  } = {},
 ): string {
-  const prefix = status ? `${status} ` : "";
+  const parts: string[] = [];
+  if (status) parts.push(status);
   if (!preview.truncated) {
-    return (
-      `${prefix}Complete output is included in content ` +
-      `(${preview.originalCharacters} characters, ${preview.originalLines} lines).`
+    parts.push(
+      `Complete output is included inline (${preview.originalCharacters} characters, ${preview.originalLines} lines).`,
+    );
+  } else {
+    parts.push(
+      `Inline output contains a bounded head/tail preview (${preview.inlineCharacters} of ${preview.originalCharacters} characters, ${preview.originalLines} original lines; ${preview.omittedCharacters} characters omitted).`,
     );
   }
-
-  return (
-    `${prefix}Content contains a bounded head/tail preview ` +
-    `(${preview.inlineCharacters} of ${preview.originalCharacters} characters, ` +
-    `${preview.originalLines} original lines; ${preview.omittedCharacters} characters omitted).`
-  );
+  if (options.fullInlineRefused) {
+    parts.push("Full inline output exceeded the configured hard ceiling.");
+  }
+  if (options.outputId) {
+    parts.push(
+      options.storedComplete === false
+        ? `Output reference ${options.outputId} is incomplete because the storage ceiling was reached.`
+        : `Full output reference: ${options.outputId}.`,
+    );
+  }
+  return parts.join(" ");
 }
 
 export function outputMetadata(preview: OutputPreview): {

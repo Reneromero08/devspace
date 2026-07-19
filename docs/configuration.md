@@ -38,7 +38,11 @@ npx @waishnav/devspace config set publicBaseUrl https://devspace.example.com
 | `DEVSPACE_OAUTH_OWNER_TOKEN` | Owner password for OAuth approval. Must be at least 16 characters. |
 | `DEVSPACE_WORKTREE_ROOT` | Directory for managed Git worktrees. Defaults to `~/.devspace/worktrees`. |
 | `DEVSPACE_STATE_DIR` | Directory for SQLite state. Defaults to `~/.local/share/devspace`. |
-| `DEVSPACE_INLINE_OUTPUT_CHARACTERS` | Maximum characters returned inline for text-heavy tool output. Defaults to `12000`; larger results use a bounded head/tail preview. |
+| `DEVSPACE_OUTPUT_MODE` | Default inline behavior for text-heavy tools: `auto`, `full`, `preview`, or `metadata`. Defaults to `auto`. |
+| `DEVSPACE_INLINE_OUTPUT_CHARACTERS` | Soft inline ceiling used by `auto` and `preview`. Defaults to `12000`. |
+| `DEVSPACE_HARD_INLINE_OUTPUT_CHARACTERS` | Maximum output that `full` may return inline. Defaults to `500000`. |
+| `DEVSPACE_OUTPUT_RETENTION_HOURS` | Hours preserved command output remains available through `read_output`. Defaults to `24`. |
+| `DEVSPACE_MAX_STORED_OUTPUT_BYTES` | Maximum bytes retained for one command output. Defaults to `104857600` (100 MiB). |
 
 ## OAuth
 
@@ -78,30 +82,70 @@ Codex-mode commands run without a PTY by default. Set `tty: true` on
 `node-pty` dependency; `write_stdin` can send input, poll output, and resize PTY
 sessions.
 
-## Inline Output Limits
+## Command Output Retention and Inline Modes
 
-Text-heavy tools such as `read`, `grep`, `glob`, `ls`, `bash`, `exec_command`, and
-`write_stdin` return one bounded model-readable preview instead of copying the complete
-output into every MCP response channel.
+Shell and process tools preserve complete stdout and stderr locally before constructing
+the MCP response. The response can then expose the output in one of four modes without
+making the local log the conversation transcript.
 
-Configure the ceiling through the environment:
+| Mode | Behavior |
+| --- | --- |
+| `auto` | Return complete output below the soft inline ceiling; otherwise return a bounded head/tail preview plus an `outputId`. |
+| `full` | Request complete inline output. If it exceeds the hard inline ceiling, DevSpace refuses the full inline request and returns a preview plus an `outputId`. |
+| `preview` | Return a bounded head/tail preview and preserve the complete output under an `outputId`. |
+| `metadata` | Return only status, size, digest, retention metadata, and an `outputId`. |
 
-```bash
-DEVSPACE_INLINE_OUTPUT_CHARACTERS=12000 npx @waishnav/devspace serve
-```
-
-or persist it in `~/.devspace/config.json`:
+`bash`, `exec_command`, and `write_stdin` accept optional per-call fields:
 
 ```json
 {
-  "inlineOutputCharacters": 12000
+  "outputMode": "preview",
+  "maxInlineCharacters": 20000
 }
 ```
 
-The result metadata reports the original character and line counts, the inline preview
-size, and whether characters were omitted. Narrow the command or request a smaller file
-range when more detail is needed. When widgets are set to `changes` or `off`, text-heavy
-tools also omit their card payload instead of sending an unused second preview to the UI.
+The per-call ceiling cannot exceed the server hard ceiling. When the output is stored,
+the result includes an `outputId`, SHA-256 digest, original byte/character/line counts,
+retention deadline, and whether storage was complete.
+
+Retrieve stored output in bounded character chunks:
+
+```json
+{
+  "workspaceId": "ws_...",
+  "outputId": "out_...",
+  "offset": 0,
+  "limit": 12000
+}
+```
+
+The `read_output` response returns `nextOffset` and `complete`, so clients can reconstruct
+the full output and verify its digest without asking for one enormous MCP result.
+Output IDs are bound to the workspace that created them.
+
+Persist defaults in `~/.devspace/config.json`:
+
+```json
+{
+  "outputMode": "auto",
+  "inlineOutputCharacters": 12000,
+  "hardInlineOutputCharacters": 500000,
+  "outputRetentionHours": 24,
+  "maxStoredOutputBytes": 104857600
+}
+```
+
+Equivalent environment variables are listed above. Stored logs live under the configured
+DevSpace state directory in `outputs/`. If an individual result exceeds
+`maxStoredOutputBytes`, DevSpace records `outputStoredCompletely: false` rather than
+silently claiming that the complete output is available.
+
+`read`, `grep`, `glob`, and `ls` also accept the inline mode controls, but they do not
+create command-output records. Their native path, line, and pattern controls remain the
+preferred way to narrow large inspection results.
+
+When widgets are set to `changes` or `off`, text-heavy tools omit unused card payloads
+instead of sending another preview to the UI.
 
 ## Widgets
 

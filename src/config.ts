@@ -3,7 +3,15 @@ import { join, resolve } from "node:path";
 import { expandHomePath } from "./roots.js";
 import type { LoggingConfig, LogFormat, LogLevel } from "./logger.js";
 import type { OAuthConfig } from "./oauth-provider.js";
-import { DEFAULT_INLINE_OUTPUT_CHARACTERS } from "./tool-output.js";
+import {
+  DEFAULT_HARD_INLINE_OUTPUT_CHARACTERS,
+  DEFAULT_INLINE_OUTPUT_CHARACTERS,
+  type OutputMode,
+} from "./tool-output.js";
+import {
+  DEFAULT_MAX_STORED_OUTPUT_BYTES,
+  DEFAULT_OUTPUT_RETENTION_HOURS,
+} from "./output-store.js";
 import { devspaceAgentsDir, devspaceSkillsDir, loadDevspaceFiles } from "./user-config.js";
 
 export type ToolMode = "minimal" | "full" | "codex";
@@ -20,7 +28,11 @@ export interface ServerConfig {
   publicBaseUrl: string;
   toolMode: ToolMode;
   widgets: WidgetMode;
+  outputMode: OutputMode;
   inlineOutputCharacters: number;
+  hardInlineOutputCharacters: number;
+  outputRetentionHours: number;
+  maxStoredOutputBytes: number;
   stateDir: string;
   worktreeRoot: string;
   skillsEnabled: boolean;
@@ -156,6 +168,12 @@ function parseWidgetMode(value: string | undefined): WidgetMode {
   throw new Error(`Invalid DEVSPACE_WIDGETS: ${value}`);
 }
 
+function parseOutputMode(value: string | undefined): OutputMode {
+  if (!value || value === "auto") return "auto";
+  if (value === "full" || value === "preview" || value === "metadata") return value;
+  throw new Error(`Invalid DEVSPACE_OUTPUT_MODE: ${value}`);
+}
+
 function parseRequiredSecret(value: string | undefined, name: string): string {
   const secret = value?.trim();
   if (!secret) {
@@ -216,6 +234,21 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
     new URL(publicBaseUrl).hostname,
     ...(files.config.allowedHosts ?? []),
   ];
+  const inlineOutputCharacters = parsePositiveInteger(
+    env.DEVSPACE_INLINE_OUTPUT_CHARACTERS ?? files.config.inlineOutputCharacters,
+    DEFAULT_INLINE_OUTPUT_CHARACTERS,
+    "DEVSPACE_INLINE_OUTPUT_CHARACTERS",
+  );
+  const hardInlineOutputCharacters = parsePositiveInteger(
+    env.DEVSPACE_HARD_INLINE_OUTPUT_CHARACTERS ?? files.config.hardInlineOutputCharacters,
+    DEFAULT_HARD_INLINE_OUTPUT_CHARACTERS,
+    "DEVSPACE_HARD_INLINE_OUTPUT_CHARACTERS",
+  );
+  if (inlineOutputCharacters > hardInlineOutputCharacters) {
+    throw new Error(
+      "DEVSPACE_INLINE_OUTPUT_CHARACTERS cannot exceed DEVSPACE_HARD_INLINE_OUTPUT_CHARACTERS.",
+    );
+  }
 
   return {
     host,
@@ -226,10 +259,20 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
     publicBaseUrl,
     toolMode: parseToolMode(env),
     widgets: parseWidgetMode(env.DEVSPACE_WIDGETS),
-    inlineOutputCharacters: parsePositiveInteger(
-      env.DEVSPACE_INLINE_OUTPUT_CHARACTERS ?? files.config.inlineOutputCharacters,
-      DEFAULT_INLINE_OUTPUT_CHARACTERS,
-      "DEVSPACE_INLINE_OUTPUT_CHARACTERS",
+    outputMode: parseOutputMode(
+      env.DEVSPACE_OUTPUT_MODE ?? files.config.outputMode,
+    ),
+    inlineOutputCharacters,
+    hardInlineOutputCharacters,
+    outputRetentionHours: parsePositiveInteger(
+      env.DEVSPACE_OUTPUT_RETENTION_HOURS ?? files.config.outputRetentionHours,
+      DEFAULT_OUTPUT_RETENTION_HOURS,
+      "DEVSPACE_OUTPUT_RETENTION_HOURS",
+    ),
+    maxStoredOutputBytes: parsePositiveInteger(
+      env.DEVSPACE_MAX_STORED_OUTPUT_BYTES ?? files.config.maxStoredOutputBytes,
+      DEFAULT_MAX_STORED_OUTPUT_BYTES,
+      "DEVSPACE_MAX_STORED_OUTPUT_BYTES",
     ),
     stateDir: resolve(expandHomePath(env.DEVSPACE_STATE_DIR ?? files.config.stateDir ?? defaultStateDir())),
     worktreeRoot: resolve(expandHomePath(env.DEVSPACE_WORKTREE_ROOT ?? files.config.worktreeRoot ?? defaultWorktreeRoot())),

@@ -1,4 +1,8 @@
 import assert from "node:assert/strict";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { OutputStore } from "./output-store.js";
 import { HeadTailBuffer, ProcessSessionManager } from "./process-sessions.js";
 
 const smallBuffer = new HeadTailBuffer(100);
@@ -28,9 +32,13 @@ assert.equal(unicodeResult.truncated, true);
 assert.match(unicodeResult.output, /^a🙂/);
 assert.match(unicodeResult.output, /🙂c$/);
 
+const outputStore = new OutputStore({
+  root: mkdtempSync(join(tmpdir(), "devspace-process-output-test-")),
+});
 const manager = new ProcessSessionManager({
   maxBufferCharacters: 1_024,
   completedSessionTtlMs: 1_000,
+  outputStore,
 });
 
 const node = process.platform === "win32"
@@ -47,6 +55,11 @@ assert.equal(foreground.running, false);
 assert.equal(foreground.exitCode, 0);
 assert.match(foreground.output, /foreground/);
 assert.equal(foreground.sessionId, undefined);
+assert.match(foreground.outputId, /^out_/);
+assert.equal(
+  outputStore.readAll(foreground.outputId, "workspace-a"),
+  "foreground\n",
+);
 
 const environment = await manager.start({
   workspaceId: "workspace-a",
@@ -67,6 +80,7 @@ const background = await manager.start({
 assert.equal(background.running, true);
 assert.ok(background.sessionId);
 assert.equal(typeof background.sessionId, "number");
+assert.match(background.outputId, /^out_/);
 
 await assert.rejects(
   manager.write({
@@ -84,7 +98,12 @@ const completed = await manager.write({
 });
 assert.equal(completed.running, false);
 assert.equal(completed.exitCode, 0);
+assert.equal(completed.outputId, background.outputId);
 assert.match(completed.output, /finished/);
+assert.match(
+  outputStore.readAll(completed.outputId, "workspace-a") ?? "",
+  /finished/,
+);
 
 const interactive = await manager.start({
   workspaceId: "workspace-a",
@@ -130,6 +149,14 @@ const noisyInteractive = await manager.start({
 });
 assert.equal(noisyInteractive.running, true);
 assert.ok(noisyInteractive.sessionId);
+assert.equal(noisyInteractive.outputId.startsWith("out_"), true);
+const runningRecord = outputStore.get(noisyInteractive.outputId, "workspace-a");
+assert.equal(runningRecord.status, "running");
+assert.ok(runningRecord.characters > 0);
+assert.match(
+  outputStore.readChunk(noisyInteractive.outputId, "workspace-a", 0, 1_000).text,
+  /tick/,
+);
 
 await new Promise((resolve) => setTimeout(resolve, 50));
 const noisyInputResult = await manager.write({
@@ -176,7 +203,21 @@ if (!buffered.outputTruncated && buffered.sessionId) {
   });
 }
 assert.equal(buffered.outputTruncated, true);
-if (buffered.sessionId) manager.terminate("workspace-a", buffered.sessionId);
+assert.match(buffered.outputId, /^out_/);
+if (buffered.running && buffered.sessionId) {
+  manager.terminate("workspace-a", buffered.sessionId);
+  buffered = await manager.write({
+    workspaceId: "workspace-a",
+    sessionId: buffered.sessionId,
+    yieldTimeMs: 2_000,
+    maxOutputTokens: 100,
+  });
+}
+assert.equal(buffered.running, false);
+const fullBuffered = outputStore.readAll(buffered.outputId, "workspace-a");
+assert.ok(fullBuffered);
+assert.ok((fullBuffered ?? "").length >= 5_001);
+assert.match(fullBuffered ?? "", /^x+/);
 
 try {
   if (process.platform === "win32") {

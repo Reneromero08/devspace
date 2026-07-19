@@ -15,7 +15,11 @@ export interface DevspaceUserConfig {
   allowedRoots?: string[];
   publicBaseUrl?: string | null;
   allowedHosts?: string[];
+  outputMode?: "auto" | "full" | "preview" | "metadata";
   inlineOutputCharacters?: number;
+  hardInlineOutputCharacters?: number;
+  outputRetentionHours?: number;
+  maxStoredOutputBytes?: number;
   stateDir?: string;
   worktreeRoot?: string;
   agentDir?: string;

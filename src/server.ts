@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { readFileSync, rmSync } from "node:fs";
 import { access, realpath } from "node:fs/promises";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { createMcpExpressApp } from "@modelcontextprotocol/sdk/server/express.js";
@@ -41,14 +42,15 @@ import {
   type McpSessionCloseResult,
 } from "./mcp-sessions.js";
 import { ProcessSessionManager, type ProcessSnapshot } from "./process-sessions.js";
+import { OutputStore, type StoredOutputRecord } from "./output-store.js";
 import { createReviewCheckpointManager } from "./review-checkpoints.js";
 import { shutdownHttpServer } from "./server-shutdown.js";
 import { formatPathForPrompt } from "./skills.js";
 import {
-  createOutputPreview,
   outputMetadata,
-  outputReceiptText,
-  type OutputPreview,
+  presentOutput,
+  type OutputMode,
+  type OutputPresentation,
 } from "./tool-output.js";
 import { createWorkspaceStore } from "./workspace-store.js";
 import { formatAgentsPath, WorkspaceRegistry } from "./workspaces.js";
@@ -175,6 +177,7 @@ function toolResultMeta(
 const toolNames = {
   openWorkspace: "open_workspace",
   read: "read",
+  readOutput: "read_output",
   write: "write",
   edit: "edit",
   grep: "grep",
@@ -202,7 +205,7 @@ function serverInstructions(config: ServerConfig): string {
       : "";
 
   if (config.toolMode === "codex") {
-    return `Use DevSpace as a local coding workspace. Call ${toolNames.openWorkspace} once per project folder or worktree and reuse its workspaceId. Use ${toolNames.read} for direct file reads, apply_patch for all file modifications, exec_command for inspection, tests, builds, and other commands, and write_stdin to poll or interact with running processes. Follow instructions returned by ${toolNames.openWorkspace}; read applicable instruction and skill files before working in their scope.${showChangesInstruction}`;
+    return `Use DevSpace as a local coding workspace. Call ${toolNames.openWorkspace} once per project folder or worktree and reuse its workspaceId. Use ${toolNames.read} for direct file reads, apply_patch for all file modifications, exec_command for inspection, tests, builds, and other commands, write_stdin to poll or interact with running processes, and ${toolNames.readOutput} to retrieve stored command output in bounded chunks. Follow instructions returned by ${toolNames.openWorkspace}; read applicable instruction and skill files before working in their scope.${showChangesInstruction}`;
   }
 
   const inspection = config.toolMode !== "full"
@@ -215,7 +218,7 @@ function serverInstructions(config: ServerConfig): string {
 
   const agentsMd = `Follow instructions returned by ${toolNames.openWorkspace}. Before working under a path listed in availableAgentsFiles, use ${toolNames.read} to inspect that instruction file and follow it. `;
 
-  return `Use DevSpace as a local coding workspace. Call ${toolNames.openWorkspace} once per project folder or worktree to obtain a workspaceId. Reuse that same workspaceId for all later file, search, edit, write, show-changes, and shell tools in that folder; do not call ${toolNames.openWorkspace} again unless switching folders/worktrees, changing checkout/worktree mode, the workspaceId is rejected as unknown, or the user explicitly asks to reopen. ${agentsMd}${skills}${inspection}Prefer ${toolNames.edit} for targeted modifications, ${toolNames.write} only for new files or complete rewrites, and ${toolNames.shell} for tests, builds, git inspection, package scripts, and commands that are better executed by the shell. Do not create or modify files with ${toolNames.shell}; avoid shell redirection, heredocs, tee, sed -i, perl -i, node/python/ruby scripts, or any command whose purpose is to write project files.${showChangesInstruction}`;
+  return `Use DevSpace as a local coding workspace. Call ${toolNames.openWorkspace} once per project folder or worktree to obtain a workspaceId. Reuse that same workspaceId for all later file, search, edit, write, show-changes, and shell tools in that folder; do not call ${toolNames.openWorkspace} again unless switching folders/worktrees, changing checkout/worktree mode, the workspaceId is rejected as unknown, or the user explicitly asks to reopen. ${agentsMd}${skills}${inspection}Prefer ${toolNames.edit} for targeted modifications, ${toolNames.write} only for new files or complete rewrites, and ${toolNames.shell} for tests, builds, git inspection, package scripts, and commands that are better executed by the shell. Use ${toolNames.readOutput} to retrieve stored shell output in bounded chunks. Do not create or modify files with ${toolNames.shell}; avoid shell redirection, heredocs, tee, sed -i, perl -i, node/python/ruby scripts, or any command whose purpose is to write project files.${showChangesInstruction}`;
 }
 
 function formatVisibleAgent(agent: {
@@ -257,6 +260,14 @@ function boundedTextOutputSchema(extra: z.ZodRawShape = {}): z.ZodRawShape {
     inlineOutputCharacters: z.number().int().nonnegative(),
     inlineOutputTruncated: z.boolean(),
     omittedOutputCharacters: z.number().int().nonnegative(),
+    outputModeRequested: z.enum(["auto", "full", "preview", "metadata"]),
+    outputModeApplied: z.enum(["full", "preview", "metadata"]),
+    fullInlineRefused: z.boolean(),
+    outputId: z.string().optional(),
+    outputStoredCompletely: z.boolean().optional(),
+    outputSha256: z.string().optional(),
+    outputBytes: z.number().int().nonnegative().optional(),
+    outputExpiresAt: z.string().optional(),
     ...extra,
   });
 }
@@ -373,41 +384,130 @@ function textBlock(text: string): ToolContent {
   return { type: "text", text };
 }
 
-function boundedToolContent(
+interface OutputControls {
+  outputMode?: OutputMode;
+  maxInlineCharacters?: number;
+}
+
+const outputControlSchema = {
+  outputMode: z
+    .enum(["auto", "full", "preview", "metadata"])
+    .optional()
+    .describe(
+      "Inline output behavior. auto returns complete output below the configured threshold and a preview above it; full requests complete inline output up to the hard ceiling; preview always uses a bounded preview; metadata omits inline output and returns an output reference when available.",
+    ),
+  maxInlineCharacters: z
+    .number()
+    .int()
+    .positive()
+    .optional()
+    .describe(
+      "Optional per-call inline character ceiling. Cannot exceed the server hard ceiling.",
+    ),
+} satisfies z.ZodRawShape;
+
+function effectiveInlineLimit(
+  config: ServerConfig,
+  requested: number | undefined,
+): number {
+  const limit = requested ?? config.inlineOutputCharacters;
+  if (limit > config.hardInlineOutputCharacters) {
+    throw new Error(
+      `maxInlineCharacters ${limit} exceeds the server hard ceiling ${config.hardInlineOutputCharacters}.`,
+    );
+  }
+  return limit;
+}
+
+function presentToolText(
+  value: string,
+  config: ServerConfig,
+  controls: OutputControls = {},
+  options: {
+    status?: string;
+    outputRecord?: StoredOutputRecord;
+    fullAvailable?: boolean;
+  } = {},
+): OutputPresentation {
+  return presentOutput(value, {
+    mode: controls.outputMode ?? config.outputMode,
+    inlineLimit: effectiveInlineLimit(config, controls.maxInlineCharacters),
+    hardInlineLimit: config.hardInlineOutputCharacters,
+    status: options.status,
+    outputId: options.outputRecord?.outputId,
+    storedComplete: options.outputRecord?.storedComplete,
+    fullAvailable: options.fullAvailable,
+  });
+}
+
+function presentToolContent(
   content: ToolContent[],
-  maxCharacters: number,
-): { content: ToolContent[]; preview: OutputPreview } {
-  const preview = createOutputPreview(contentText(content), maxCharacters);
+  config: ServerConfig,
+  controls: OutputControls = {},
+  options: {
+    status?: string;
+    outputRecord?: StoredOutputRecord;
+    fullAvailable?: boolean;
+  } = {},
+): { content: ToolContent[]; presentation: OutputPresentation } {
+  const presentation = presentToolText(
+    contentText(content),
+    config,
+    controls,
+    options,
+  );
   const nonTextContent = content.filter((item) => item.type !== "text");
   return {
-    content: [textBlock(preview.text), ...nonTextContent],
-    preview,
+    content: [textBlock(presentation.text), ...nonTextContent],
+    presentation,
   };
 }
 
-function boundedSummary(preview: OutputPreview): Record<string, unknown> {
+function widgetPreviewContent(
+  content: ToolContent[],
+  config: ServerConfig,
+  status?: string,
+): ToolContent[] {
+  return presentToolContent(
+    content,
+    config,
+    {
+      outputMode: "preview",
+      maxInlineCharacters: config.inlineOutputCharacters,
+    },
+    { status },
+  ).content;
+}
+
+function outputSummary(presentation: OutputPresentation): Record<string, unknown> {
   return {
-    lines: preview.originalLines,
-    characters: preview.originalCharacters,
-    inlineCharacters: preview.inlineCharacters,
-    inlineTruncated: preview.truncated,
-    omittedCharacters: preview.omittedCharacters,
+    lines: presentation.preview.originalLines,
+    characters: presentation.preview.originalCharacters,
+    inlineCharacters: presentation.preview.inlineCharacters,
+    inlineTruncated: presentation.preview.truncated,
+    omittedCharacters: presentation.preview.omittedCharacters,
+    outputModeRequested: presentation.requestedMode,
+    outputModeApplied: presentation.appliedMode,
+    fullInlineRefused: presentation.fullInlineRefused,
   };
 }
 
-function boundResponseContent<T extends { content: ToolContent[] }>(
-  response: T,
-  maxCharacters: number,
-): T {
-  const bounded = boundedToolContent(response.content, maxCharacters);
-  return { ...response, content: bounded.content };
-}
-
-function boundedStructuredContent(preview: OutputPreview, status?: string) {
+function structuredOutput(
+  presentation: OutputPresentation,
+  record?: StoredOutputRecord,
+) {
   return {
-    result: preview.text,
-    outputReceipt: outputReceiptText(preview, status),
-    ...outputMetadata(preview),
+    result: presentation.text,
+    outputReceipt: presentation.outputReceipt,
+    ...outputMetadata(presentation.preview),
+    outputModeRequested: presentation.requestedMode,
+    outputModeApplied: presentation.appliedMode,
+    fullInlineRefused: presentation.fullInlineRefused,
+    outputId: record?.outputId,
+    outputStoredCompletely: record?.storedComplete,
+    outputSha256: record?.sha256,
+    outputBytes: record?.bytes,
+    outputExpiresAt: record?.expiresAt,
   };
 }
 
@@ -554,6 +654,68 @@ async function assertWorkspaceAppAssets(): Promise<void> {
   }
 }
 
+function shellStatus(response: Awaited<ReturnType<typeof runShellTool>>): string {
+  if (response.details?.timedOut) return "Command timed out.";
+  if (response.details?.cancelled) return "Command aborted.";
+  if (response.details?.exitCode !== undefined) {
+    return `Command exited with code ${response.details.exitCode}.`;
+  }
+  return response.isError ? "Command failed." : "Command completed successfully.";
+}
+
+function stripPiShellDecorations(value: string): string {
+  return value
+    .replace(/\n\n\[Showing[^\]]*Full output:[^\]]+\]\s*$/s, "")
+    .replace(/\n\nCommand exited with code\s+-?\d+\s*$/s, "")
+    .replace(/\n\nCommand timed out[^\n]*\s*$/s, "")
+    .replace(/\n\nCommand aborted\s*$/s, "")
+    .replace(/^\(no output\)$/, "");
+}
+
+function shouldStoreShellOutput(
+  value: string,
+  config: ServerConfig,
+  controls: OutputControls,
+  hasFullOutputPath: boolean,
+): boolean {
+  const mode = controls.outputMode ?? config.outputMode;
+  return (
+    hasFullOutputPath ||
+    mode === "preview" ||
+    mode === "metadata" ||
+    Array.from(value).length > effectiveInlineLimit(config, controls.maxInlineCharacters)
+  );
+}
+
+async function captureShellOutput(
+  outputStore: OutputStore,
+  workspaceId: string,
+  response: Awaited<ReturnType<typeof runShellTool>>,
+  config: ServerConfig,
+  controls: OutputControls,
+): Promise<{ value: string; record?: StoredOutputRecord }> {
+  const previewText = stripPiShellDecorations(contentText(response.content));
+  const fullOutputPath = response.details?.fullOutputPath;
+  if (!shouldStoreShellOutput(previewText, config, controls, Boolean(fullOutputPath))) {
+    return { value: previewText };
+  }
+
+  let record: StoredOutputRecord;
+  if (fullOutputPath) {
+    try {
+      record = await outputStore.storeFile(workspaceId, "bash", fullOutputPath);
+    } finally {
+      rmSync(fullOutputPath, { force: true });
+    }
+  } else {
+    record = outputStore.storeText(workspaceId, "bash", previewText);
+  }
+  return {
+    value: outputStore.readAll(record.outputId, workspaceId) ?? previewText,
+    record,
+  };
+}
+
 function processStatus(snapshot: ProcessSnapshot): string {
   return snapshot.running
     ? `Process running with session ID ${snapshot.sessionId}.`
@@ -562,13 +724,9 @@ function processStatus(snapshot: ProcessSnapshot): string {
       : `Process exited with code ${snapshot.exitCode ?? "unknown"}.`;
 }
 
-function processResult(snapshot: ProcessSnapshot): string {
-  const status = processStatus(snapshot);
-  return snapshot.output ? `${snapshot.output.replace(/\n$/, "")}\n${status}` : status;
-}
-
 function processOutputSchema(): z.ZodRawShape {
   return boundedTextOutputSchema({
+    outputId: z.string(),
     sessionId: z.number().optional(),
     running: z.boolean(),
     exitCode: z.number().int().optional(),
@@ -580,24 +738,39 @@ function processOutputSchema(): z.ZodRawShape {
 
 function processToolResponse(
   config: ServerConfig,
+  outputStore: OutputStore,
   tool: "exec_command" | "write_stdin",
   workspaceId: string,
   snapshot: ProcessSnapshot,
   summary: Record<string, unknown>,
+  controls: OutputControls,
 ) {
-  const bounded = boundedToolContent(
-    [textBlock(processResult(snapshot))],
-    config.inlineOutputCharacters,
+  const record = outputStore.get(snapshot.outputId, workspaceId);
+  const completeOutput = snapshot.running
+    ? undefined
+    : outputStore.readAll(snapshot.outputId, workspaceId);
+  const value = completeOutput ?? snapshot.output;
+  const presentation = presentToolText(value, config, controls, {
+    status: processStatus(snapshot),
+    outputRecord: record,
+    fullAvailable: completeOutput !== undefined,
+  });
+  const content = [textBlock(presentation.text)];
+  const cardContent = widgetPreviewContent(
+    [textBlock(value)],
+    config,
+    processStatus(snapshot),
   );
   return {
-    content: bounded.content,
+    content,
     _meta: toolResultMeta(config, "shell", tool, {
       workspaceId,
-      summary: { ...summary, ...boundedSummary(bounded.preview) },
-      payload: { content: bounded.content },
+      summary: { ...summary, ...outputSummary(presentation) },
+      payload: { content: cardContent },
     }),
     structuredContent: {
-      ...boundedStructuredContent(bounded.preview, processStatus(snapshot)),
+      ...structuredOutput(presentation, record),
+      outputId: snapshot.outputId,
       sessionId: snapshot.sessionId,
       running: snapshot.running,
       exitCode: snapshot.exitCode,
@@ -613,6 +786,7 @@ function registerCodexProcessTools(
   config: ServerConfig,
   workspaces: WorkspaceRegistry,
   processSessions: ProcessSessionManager,
+  outputStore: OutputStore,
 ): void {
   registerAppTool(
     server,
@@ -647,13 +821,25 @@ function registerCodexProcessTools(
           .positive()
           .max(100_000)
           .optional()
-          .describe("Approximate output token budget. Defaults to 10000."),
+          .describe("Approximate executor output token budget. Defaults to 10000."),
+        ...outputControlSchema,
       },
       outputSchema: processOutputSchema(),
       ...toolWidgetDescriptorMeta(config, "shell"),
       annotations: SHELL_TOOL_ANNOTATIONS,
     },
-    async ({ workspaceId, cmd, tty, columns, rows, workingDirectory, yieldTimeMs, maxOutputTokens }) => {
+    async ({
+      workspaceId,
+      cmd,
+      tty,
+      columns,
+      rows,
+      workingDirectory,
+      yieldTimeMs,
+      maxOutputTokens,
+      outputMode,
+      maxInlineCharacters,
+    }) => {
       const startedAt = performance.now();
       const workspace = workspaces.getWorkspace(workspaceId);
       const cwd = workspaces.resolveWorkingDirectory(workspace, workingDirectory);
@@ -679,13 +865,21 @@ function registerCodexProcessTools(
         durationMs: Math.round(performance.now() - startedAt),
       });
 
-      return processToolResponse(config, "exec_command", workspaceId, snapshot, {
-        command: cmd,
-        workingDirectory: workingDirectory ?? ".",
-        running: snapshot.running,
-        exitCode: snapshot.exitCode,
-        wallTimeMs: snapshot.wallTimeMs,
-      });
+      return processToolResponse(
+        config,
+        outputStore,
+        "exec_command",
+        workspaceId,
+        snapshot,
+        {
+          command: cmd,
+          workingDirectory: workingDirectory ?? ".",
+          running: snapshot.running,
+          exitCode: snapshot.exitCode,
+          wallTimeMs: snapshot.wallTimeMs,
+        },
+        { outputMode, maxInlineCharacters },
+      );
     },
   );
 
@@ -715,13 +909,24 @@ function registerCodexProcessTools(
           .positive()
           .max(100_000)
           .optional()
-          .describe("Approximate output token budget. Defaults to 10000."),
+          .describe("Approximate executor output token budget. Defaults to 10000."),
+        ...outputControlSchema,
       },
       outputSchema: processOutputSchema(),
       ...toolWidgetDescriptorMeta(config, "shell"),
       annotations: SHELL_TOOL_ANNOTATIONS,
     },
-    async ({ workspaceId, sessionId, chars, columns, rows, yieldTimeMs, maxOutputTokens }) => {
+    async ({
+      workspaceId,
+      sessionId,
+      chars,
+      columns,
+      rows,
+      yieldTimeMs,
+      maxOutputTokens,
+      outputMode,
+      maxInlineCharacters,
+    }) => {
       const startedAt = performance.now();
       workspaces.getWorkspace(workspaceId);
       const snapshot = await processSessions.write({
@@ -741,13 +946,21 @@ function registerCodexProcessTools(
         durationMs: Math.round(performance.now() - startedAt),
       });
 
-      return processToolResponse(config, "write_stdin", workspaceId, snapshot, {
-        sessionId,
-        charactersWritten: chars?.length ?? 0,
-        running: snapshot.running,
-        exitCode: snapshot.exitCode,
-        wallTimeMs: snapshot.wallTimeMs,
-      });
+      return processToolResponse(
+        config,
+        outputStore,
+        "write_stdin",
+        workspaceId,
+        snapshot,
+        {
+          sessionId,
+          charactersWritten: chars?.length ?? 0,
+          running: snapshot.running,
+          exitCode: snapshot.exitCode,
+          wallTimeMs: snapshot.wallTimeMs,
+        },
+        { outputMode, maxInlineCharacters },
+      );
     },
   );
 }
@@ -757,6 +970,7 @@ function createMcpServer(
   workspaces: WorkspaceRegistry,
   reviewCheckpoints: ReturnType<typeof createReviewCheckpointManager>,
   processSessions: ProcessSessionManager,
+  outputStore: OutputStore,
   localAgentProviders: LocalAgentProviderAvailability[],
 ): McpServer {
   const server = new McpServer(
@@ -965,6 +1179,81 @@ function createMcpServer(
 
   registerAppTool(
     server,
+    toolNames.readOutput,
+    {
+      title: "Read stored output",
+      description:
+        "Read a bounded character range from complete command output previously preserved by bash, exec_command, or write_stdin. The outputId is workspace-bound and expires according to server retention settings.",
+      inputSchema: {
+        workspaceId: z
+          .string()
+          .describe("Workspace identifier that produced the output."),
+        outputId: z.string().describe("Output identifier returned by a command tool."),
+        offset: z
+          .number()
+          .int()
+          .nonnegative()
+          .optional()
+          .describe("Zero-based character offset. Defaults to 0."),
+        limit: z
+          .number()
+          .int()
+          .positive()
+          .max(config.hardInlineOutputCharacters)
+          .optional()
+          .describe(
+            `Maximum characters to return. Defaults to ${config.inlineOutputCharacters}; maximum ${config.hardInlineOutputCharacters}.`,
+          ),
+      },
+      outputSchema: resultOutputSchema({
+        outputId: z.string(),
+        offset: z.number().int().nonnegative(),
+        returnedCharacters: z.number().int().nonnegative(),
+        nextOffset: z.number().int().nonnegative(),
+        complete: z.boolean(),
+        outputCharacters: z.number().int().nonnegative(),
+        outputBytes: z.number().int().nonnegative(),
+        outputLines: z.number().int().nonnegative(),
+        outputStoredCompletely: z.boolean(),
+        outputStatus: z.enum(["running", "complete", "aborted"]),
+        outputSha256: z.string().optional(),
+        outputExpiresAt: z.string(),
+      }),
+      _meta: {},
+      annotations: { readOnlyHint: true },
+    },
+    async ({ workspaceId, outputId, offset = 0, limit }) => {
+      workspaces.getWorkspace(workspaceId);
+      const chunk = outputStore.readChunk(
+        outputId,
+        workspaceId,
+        offset,
+        limit ?? config.inlineOutputCharacters,
+      );
+      const result = chunk.text || "(no output in requested range)";
+      return {
+        content: [textBlock(result)],
+        structuredContent: {
+          result,
+          outputId,
+          offset: chunk.offset,
+          returnedCharacters: chunk.returnedCharacters,
+          nextOffset: chunk.nextOffset,
+          complete: chunk.complete,
+          outputCharacters: chunk.record.characters,
+          outputBytes: chunk.record.bytes,
+          outputLines: chunk.record.lines,
+          outputStoredCompletely: chunk.record.storedComplete,
+          outputStatus: chunk.record.status,
+          outputSha256: chunk.record.sha256,
+          outputExpiresAt: chunk.record.expiresAt,
+        },
+      };
+    },
+  );
+
+  registerAppTool(
+    server,
     toolNames.read,
     {
       title: "Read file",
@@ -1001,12 +1290,13 @@ function createMcpServer(
           .positive()
           .optional()
           .describe("Maximum number of lines to read."),
+        ...outputControlSchema,
       },
       outputSchema: boundedTextOutputSchema(),
       ...toolWidgetDescriptorMeta(config, "read"),
       annotations: { readOnlyHint: true },
     },
-    async ({ workspaceId, ...input }) => {
+    async ({ workspaceId, outputMode, maxInlineCharacters, ...input }) => {
       const startedAt = performance.now();
       const workspace = workspaces.getWorkspace(workspaceId);
       const readPath = workspaces.resolveReadPath(workspace, input.path);
@@ -1025,16 +1315,26 @@ function createMcpServer(
           workspaceId,
           path: input.path,
         }, response.content, startedAt);
-        return boundResponseContent(response, config.inlineOutputCharacters);
+        const presented = presentToolContent(
+          response.content,
+          config,
+          { outputMode, maxInlineCharacters },
+        );
+        return {
+          ...response,
+          content: presented.content,
+          structuredContent: structuredOutput(presented.presentation),
+        };
       }
       workspaces.markReadPathLoaded(workspace, readPath);
 
-      const bounded = boundedToolContent(
+      const presented = presentToolContent(
         response.content,
-        config.inlineOutputCharacters,
+        config,
+        { outputMode, maxInlineCharacters },
       );
       const summary = {
-        ...boundedSummary(bounded.preview),
+        ...outputSummary(presented.presentation),
         offset: input.offset ?? 1,
         limited: input.limit !== undefined,
       };
@@ -1048,14 +1348,14 @@ function createMcpServer(
 
       return {
         ...response,
-        content: bounded.content,
+        content: presented.content,
         _meta: toolResultMeta(config, "read", toolNames.read, {
           workspaceId,
           path: input.path,
           summary,
-          payload: { content: bounded.content },
+          payload: { content: widgetPreviewContent(response.content, config) },
         }),
-        structuredContent: boundedStructuredContent(bounded.preview),
+        structuredContent: structuredOutput(presented.presentation),
       };
     },
   );
@@ -1377,12 +1677,13 @@ function createMcpServer(
               "Optional path or glob scope relative to the workspace root.",
             ),
           include: z.string().optional().describe("Optional include glob."),
+          ...outputControlSchema,
         },
         outputSchema: boundedTextOutputSchema(),
         ...toolWidgetDescriptorMeta(config, "search"),
         annotations: { readOnlyHint: true },
       },
-      async ({ workspaceId, ...input }) => {
+      async ({ workspaceId, outputMode, maxInlineCharacters, ...input }) => {
         const startedAt = performance.now();
         const workspace = workspaces.getWorkspace(workspaceId);
         if (input.path) workspaces.resolvePath(workspace, input.path);
@@ -1397,17 +1698,27 @@ function createMcpServer(
             workspaceId,
             path: input.path,
           }, response.content, startedAt);
-          return boundResponseContent(response, config.inlineOutputCharacters);
+          const presented = presentToolContent(
+            response.content,
+            config,
+            { outputMode, maxInlineCharacters },
+          );
+          return {
+            ...response,
+            content: presented.content,
+            structuredContent: structuredOutput(presented.presentation),
+          };
         }
 
-        const bounded = boundedToolContent(
+        const presented = presentToolContent(
           response.content,
-          config.inlineOutputCharacters,
+          config,
+          { outputMode, maxInlineCharacters },
         );
         const summary = {
           pattern: input.pattern,
           scope: input.path ?? ".",
-          ...boundedSummary(bounded.preview),
+          ...outputSummary(presented.presentation),
         };
         logToolCall(config, {
           tool: toolNames.grep,
@@ -1419,14 +1730,14 @@ function createMcpServer(
 
         return {
           ...response,
-          content: bounded.content,
+          content: presented.content,
           _meta: toolResultMeta(config, "search", toolNames.grep, {
             workspaceId,
             path: input.path,
             summary,
-            payload: { content: bounded.content },
+            payload: { content: widgetPreviewContent(response.content, config) },
           }),
-          structuredContent: boundedStructuredContent(bounded.preview),
+          structuredContent: structuredOutput(presented.presentation),
         };
       },
     );
@@ -1447,12 +1758,13 @@ function createMcpServer(
             .string()
             .optional()
             .describe("Optional path scope relative to the workspace root."),
+          ...outputControlSchema,
         },
         outputSchema: boundedTextOutputSchema(),
         ...toolWidgetDescriptorMeta(config, "search"),
         annotations: { readOnlyHint: true },
       },
-      async ({ workspaceId, ...input }) => {
+      async ({ workspaceId, outputMode, maxInlineCharacters, ...input }) => {
         const startedAt = performance.now();
         const workspace = workspaces.getWorkspace(workspaceId);
         if (input.path) workspaces.resolvePath(workspace, input.path);
@@ -1467,17 +1779,27 @@ function createMcpServer(
             workspaceId,
             path: input.path,
           }, response.content, startedAt);
-          return boundResponseContent(response, config.inlineOutputCharacters);
+          const presented = presentToolContent(
+            response.content,
+            config,
+            { outputMode, maxInlineCharacters },
+          );
+          return {
+            ...response,
+            content: presented.content,
+            structuredContent: structuredOutput(presented.presentation),
+          };
         }
 
-        const bounded = boundedToolContent(
+        const presented = presentToolContent(
           response.content,
-          config.inlineOutputCharacters,
+          config,
+          { outputMode, maxInlineCharacters },
         );
         const summary = {
           pattern: input.pattern,
           scope: input.path ?? ".",
-          ...boundedSummary(bounded.preview),
+          ...outputSummary(presented.presentation),
         };
         logToolCall(config, {
           tool: toolNames.glob,
@@ -1489,14 +1811,14 @@ function createMcpServer(
 
         return {
           ...response,
-          content: bounded.content,
+          content: presented.content,
           _meta: toolResultMeta(config, "search", toolNames.glob, {
             workspaceId,
             path: input.path,
             summary,
-            payload: { content: bounded.content },
+            payload: { content: widgetPreviewContent(response.content, config) },
           }),
-          structuredContent: boundedStructuredContent(bounded.preview),
+          structuredContent: structuredOutput(presented.presentation),
         };
       },
     );
@@ -1517,12 +1839,13 @@ function createMcpServer(
             .describe(
               "Directory path to list, relative to the workspace root.",
             ),
+          ...outputControlSchema,
         },
         outputSchema: boundedTextOutputSchema(),
         ...toolWidgetDescriptorMeta(config, "directory"),
         annotations: { readOnlyHint: true },
       },
-      async ({ workspaceId, ...input }) => {
+      async ({ workspaceId, outputMode, maxInlineCharacters, ...input }) => {
         const startedAt = performance.now();
         const workspace = workspaces.getWorkspace(workspaceId);
         workspaces.resolvePath(workspace, input.path);
@@ -1537,14 +1860,24 @@ function createMcpServer(
             workspaceId,
             path: input.path,
           }, response.content, startedAt);
-          return boundResponseContent(response, config.inlineOutputCharacters);
+          const presented = presentToolContent(
+            response.content,
+            config,
+            { outputMode, maxInlineCharacters },
+          );
+          return {
+            ...response,
+            content: presented.content,
+            structuredContent: structuredOutput(presented.presentation),
+          };
         }
 
-        const bounded = boundedToolContent(
+        const presented = presentToolContent(
           response.content,
-          config.inlineOutputCharacters,
+          config,
+          { outputMode, maxInlineCharacters },
         );
-        const summary = boundedSummary(bounded.preview);
+        const summary = outputSummary(presented.presentation);
         logToolCall(config, {
           tool: toolNames.ls,
           workspaceId,
@@ -1555,14 +1888,14 @@ function createMcpServer(
 
         return {
           ...response,
-          content: bounded.content,
+          content: presented.content,
           _meta: toolResultMeta(config, "directory", toolNames.ls, {
             workspaceId,
             path: input.path,
             summary,
-            payload: { content: bounded.content },
+            payload: { content: widgetPreviewContent(response.content, config) },
           }),
-          structuredContent: boundedStructuredContent(bounded.preview),
+          structuredContent: structuredOutput(presented.presentation),
         };
       },
     );
@@ -1598,12 +1931,24 @@ function createMcpServer(
           .max(300)
           .optional()
           .describe("Timeout in seconds. Defaults to 30, max 300."),
+        ...outputControlSchema,
       },
-      outputSchema: boundedTextOutputSchema(),
+      outputSchema: boundedTextOutputSchema({
+        commandStatus: z.string(),
+        exitCode: z.number().int().optional(),
+        timedOut: z.boolean(),
+        cancelled: z.boolean(),
+      }),
       ...toolWidgetDescriptorMeta(config, "shell"),
       annotations: SHELL_TOOL_ANNOTATIONS,
     },
-    async ({ workspaceId, workingDirectory, ...input }) => {
+    async ({
+      workspaceId,
+      workingDirectory,
+      outputMode,
+      maxInlineCharacters,
+      ...input
+    }) => {
       const startedAt = performance.now();
       const workspace = workspaces.getWorkspace(workspaceId);
       const cwd = workspaces.resolveWorkingDirectory(
@@ -1623,48 +1968,107 @@ function createMcpServer(
           command: input.command,
           commandLength: input.command.length,
         }, response.content, startedAt);
-        return boundResponseContent(response, config.inlineOutputCharacters);
       }
 
-      const bounded = boundedToolContent(
-        response.content,
-        config.inlineOutputCharacters,
+      const controls = { outputMode, maxInlineCharacters };
+      const captured = await captureShellOutput(
+        outputStore,
+        workspaceId,
+        response,
+        config,
+        controls,
       );
+      const presentation = presentToolText(captured.value, config, controls, {
+        status: response.isError ? shellStatus(response) : undefined,
+        outputRecord: captured.record,
+        fullAvailable: captured.record?.storedComplete ?? true,
+      });
+      const content = [textBlock(presentation.text)];
       const summary = {
         command: input.command,
         workingDirectory: workingDirectory ?? ".",
-        ...boundedSummary(bounded.preview),
+        ...outputSummary(presentation),
       };
-      logToolCall(config, {
-        tool: toolNames.shell,
-        workspaceId,
-        workingDirectory: workingDirectory ?? ".",
-        command: input.command,
-        commandLength: input.command.length,
-        success: true,
-        durationMs: Math.round(performance.now() - startedAt),
-      });
+      if (!response.isError) {
+        logToolCall(config, {
+          tool: toolNames.shell,
+          workspaceId,
+          workingDirectory: workingDirectory ?? ".",
+          command: input.command,
+          commandLength: input.command.length,
+          success: true,
+          durationMs: Math.round(performance.now() - startedAt),
+        });
+      }
 
       return {
         ...response,
-        content: bounded.content,
+        content,
         _meta: toolResultMeta(config, "shell", toolNames.shell, {
           workspaceId,
           path: workingDirectory,
           summary,
-          payload: { content: bounded.content },
+          payload: {
+            content: widgetPreviewContent(
+              [textBlock(captured.value)],
+              config,
+              response.isError ? shellStatus(response) : undefined,
+            ),
+          },
         }),
-        structuredContent: boundedStructuredContent(bounded.preview),
+        structuredContent: {
+          ...structuredOutput(presentation, captured.record),
+          commandStatus: shellStatus(response),
+          exitCode: response.details?.exitCode,
+          timedOut: response.details?.timedOut ?? false,
+          cancelled: response.details?.cancelled ?? false,
+        },
       };
     },
   );
   }
 
   if (config.toolMode === "codex") {
-    registerCodexProcessTools(server, config, workspaces, processSessions);
+    registerCodexProcessTools(
+      server,
+      config,
+      workspaces,
+      processSessions,
+      outputStore,
+    );
   }
 
   return server;
+}
+
+export function createMcpServerForTesting(config: ServerConfig): {
+  server: McpServer;
+  close(): void;
+} {
+  const workspaceStore = createWorkspaceStore(config.stateDir);
+  const workspaces = new WorkspaceRegistry(config, workspaceStore);
+  const reviewCheckpoints = createReviewCheckpointManager();
+  const outputStore = new OutputStore({
+    root: join(config.stateDir, "outputs"),
+    retentionHours: config.outputRetentionHours,
+    maxStoredOutputBytes: config.maxStoredOutputBytes,
+  });
+  const processSessions = new ProcessSessionManager({ outputStore });
+  const server = createMcpServer(
+    config,
+    workspaces,
+    reviewCheckpoints,
+    processSessions,
+    outputStore,
+    [],
+  );
+  return {
+    server,
+    close: () => {
+      processSessions.shutdown();
+      workspaceStore.close?.();
+    },
+  };
 }
 
 export function createServer(config = loadConfig()): RunningServer {
@@ -1687,7 +2091,12 @@ export function createServer(config = loadConfig()): RunningServer {
   const workspaceStore = createWorkspaceStore(config.stateDir);
   const workspaces = new WorkspaceRegistry(config, workspaceStore);
   const reviewCheckpoints = createReviewCheckpointManager();
-  const processSessions = new ProcessSessionManager();
+  const outputStore = new OutputStore({
+    root: join(config.stateDir, "outputs"),
+    retentionHours: config.outputRetentionHours,
+    maxStoredOutputBytes: config.maxStoredOutputBytes,
+  });
+  const processSessions = new ProcessSessionManager({ outputStore });
   const localAgentProviders = config.subagents
     ? getLocalAgentProviderAvailabilitySnapshot()
     : [];
@@ -1850,6 +2259,7 @@ export function createServer(config = loadConfig()): RunningServer {
           workspaces,
           reviewCheckpoints,
           processSessions,
+          outputStore,
           localAgentProviders,
         );
         await server.connect(transport);

@@ -25,6 +25,14 @@ export type ToolResponse<TDetails = unknown> = {
   isError?: boolean;
 };
 
+export interface BashToolDetails {
+  truncation?: { truncated?: boolean };
+  fullOutputPath?: string;
+  exitCode?: number;
+  timedOut?: boolean;
+  cancelled?: boolean;
+}
+
 interface ToolContext {
   cwd: string;
   root: string;
@@ -118,12 +126,39 @@ export async function listDirectoryTool(input: LsToolInput, context: ToolContext
   return runTool((params) => tool.execute("list_directory", params), input, context);
 }
 
-export async function runShellTool(input: BashToolInput, context: ToolContext): Promise<ToolResponse> {
+function bashErrorDetails(message: string): BashToolDetails {
+  const fullOutputPath = message.match(/Full output:\s*(.+?)\](?:\r?\n|$)/)?.[1];
+  const exitCodeText = message.match(/Command exited with code\s+(-?\d+)/)?.[1];
+  return {
+    fullOutputPath,
+    exitCode: exitCodeText === undefined ? undefined : Number(exitCodeText),
+    timedOut: /Command timed out/.test(message),
+    cancelled: /Command aborted/.test(message),
+  };
+}
+
+export async function runShellTool(
+  input: BashToolInput,
+  context: ToolContext,
+): Promise<ToolResponse<BashToolDetails>> {
   const tool = createBashTool(context.cwd);
   const timeout = input.timeout === undefined ? 30 : Math.min(input.timeout, 300);
 
-  return runTool((params) => tool.execute("run_shell", params), {
-    command: input.command,
-    timeout,
-  }, context);
+  try {
+    const result = await tool.execute("run_shell", {
+      command: input.command,
+      timeout,
+    });
+    return {
+      content: toMcpContent(result),
+      details: result.details as BashToolDetails | undefined,
+    };
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    return {
+      content: [{ type: "text", text: message }],
+      details: bashErrorDetails(message),
+      isError: true,
+    };
+  }
 }

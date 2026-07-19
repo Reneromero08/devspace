@@ -161,7 +161,11 @@ async function runInit({ force }: { force: boolean }): Promise<void> {
       port,
       allowedRoots,
       publicBaseUrl,
+      outputMode: files.config.outputMode,
       inlineOutputCharacters: files.config.inlineOutputCharacters,
+      hardInlineOutputCharacters: files.config.hardInlineOutputCharacters,
+      outputRetentionHours: files.config.outputRetentionHours,
+      maxStoredOutputBytes: files.config.maxStoredOutputBytes,
       subagents: resolveSubagentsFlag(files.config),
     };
     const auth = {
@@ -220,7 +224,11 @@ async function serve(): Promise<void> {
     console.log(`public base url: ${config.publicBaseUrl}`);
     console.log(`allowed roots: ${config.allowedRoots.join(", ")}`);
     console.log(`allowed hosts: ${config.allowedHosts.join(", ")}`);
+    console.log(`output mode: ${config.outputMode}`);
     console.log(`inline output characters: ${config.inlineOutputCharacters}`);
+    console.log(`hard inline output characters: ${config.hardInlineOutputCharacters}`);
+    console.log(`output retention hours: ${config.outputRetentionHours}`);
+    console.log(`max stored output bytes: ${config.maxStoredOutputBytes}`);
     if (config.allowedHosts.includes("*")) {
       console.warn("warning: Host header allowlist is disabled because DEVSPACE_ALLOWED_HOSTS=*");
     }
@@ -266,7 +274,11 @@ async function runDoctor(): Promise<void> {
     console.log(`Public MCP URL: ${new URL("/mcp", config.publicBaseUrl).toString()}`);
     console.log(`Allowed roots: ${config.allowedRoots.join(", ")}`);
     console.log(`Allowed hosts: ${config.allowedHosts.join(", ")}`);
+    console.log(`Output mode: ${config.outputMode}`);
     console.log(`Inline output characters: ${config.inlineOutputCharacters}`);
+    console.log(`Hard inline output characters: ${config.hardInlineOutputCharacters}`);
+    console.log(`Output retention hours: ${config.outputRetentionHours}`);
+    console.log(`Max stored output bytes: ${config.maxStoredOutputBytes}`);
   } catch (error) {
     console.log(`Config status: ${error instanceof Error ? error.message : String(error)}`);
   }

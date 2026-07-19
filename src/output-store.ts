@@ -1,0 +1,305 @@
+import { createHash, randomUUID } from "node:crypto";
+import {
+  closeSync,
+  createReadStream,
+  existsSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  readdirSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+  writeSync,
+} from "node:fs";
+import { join } from "node:path";
+
+export const DEFAULT_OUTPUT_RETENTION_HOURS = 24;
+export const DEFAULT_MAX_STORED_OUTPUT_BYTES = 100 * 1024 * 1024;
+
+export type StoredOutputStatus = "running" | "complete" | "aborted";
+
+export interface StoredOutputRecord {
+  schemaVersion: "devspace.output.v1";
+  outputId: string;
+  workspaceId: string;
+  source: string;
+  createdAt: string;
+  expiresAt: string;
+  status: StoredOutputStatus;
+  characters: number;
+  bytes: number;
+  lines: number;
+  sha256?: string;
+  storedBytes: number;
+  storedComplete: boolean;
+}
+
+export interface OutputChunk {
+  record: StoredOutputRecord;
+  text: string;
+  offset: number;
+  returnedCharacters: number;
+  nextOffset: number;
+  complete: boolean;
+}
+
+interface OutputStoreOptions {
+  root: string;
+  retentionHours?: number;
+  maxStoredOutputBytes?: number;
+  now?: () => Date;
+}
+
+function characterLength(value: string): number {
+  return Array.from(value).length;
+}
+
+function utf8Prefix(value: string, maxBytes: number): string {
+  if (Buffer.byteLength(value, "utf8") <= maxBytes) return value;
+  let bytes = 0;
+  const selected: string[] = [];
+  for (const character of value) {
+    const characterBytes = Buffer.byteLength(character, "utf8");
+    if (bytes + characterBytes > maxBytes) break;
+    selected.push(character);
+    bytes += characterBytes;
+  }
+  return selected.join("");
+}
+
+function validateOutputId(outputId: string): void {
+  if (!/^out_[0-9a-f-]{36}$/.test(outputId)) {
+    throw new Error("Invalid outputId.");
+  }
+}
+
+export class OutputStore {
+  readonly root: string;
+  readonly retentionHours: number;
+  readonly maxStoredOutputBytes: number;
+  private readonly clock: () => Date;
+
+  constructor(options: OutputStoreOptions) {
+    this.root = options.root;
+    this.retentionHours = options.retentionHours ?? DEFAULT_OUTPUT_RETENTION_HOURS;
+    this.maxStoredOutputBytes =
+      options.maxStoredOutputBytes ?? DEFAULT_MAX_STORED_OUTPUT_BYTES;
+    this.clock = options.now ?? (() => new Date());
+    mkdirSync(this.root, { recursive: true });
+    this.cleanupExpired();
+  }
+
+  createWriter(workspaceId: string, source: string): OutputWriter {
+    this.cleanupExpired();
+    return new OutputWriter(this, workspaceId, source);
+  }
+
+  storeText(workspaceId: string, source: string, text: string): StoredOutputRecord {
+    const writer = this.createWriter(workspaceId, source);
+    writer.append(text);
+    return writer.finalize("complete");
+  }
+
+  async storeFile(
+    workspaceId: string,
+    source: string,
+    filePath: string,
+  ): Promise<StoredOutputRecord> {
+    if (!existsSync(filePath)) throw new Error(`Output file does not exist: ${filePath}`);
+    const writer = this.createWriter(workspaceId, source);
+    const stream = createReadStream(filePath, { encoding: "utf8" });
+    try {
+      for await (const chunk of stream) writer.append(String(chunk));
+      return writer.finalize("complete");
+    } catch (error) {
+      writer.finalize("aborted");
+      throw error;
+    }
+  }
+
+  get(outputId: string, workspaceId: string): StoredOutputRecord {
+    validateOutputId(outputId);
+    const record = this.readRecord(outputId);
+    if (record.workspaceId !== workspaceId) {
+      throw new Error(`Output ${outputId} does not belong to workspace ${workspaceId}.`);
+    }
+    if (new Date(record.expiresAt).getTime() <= this.now().getTime()) {
+      this.remove(outputId);
+      throw new Error(`Output ${outputId} has expired.`);
+    }
+    return record;
+  }
+
+  readChunk(
+    outputId: string,
+    workspaceId: string,
+    offset: number,
+    limit: number,
+  ): OutputChunk {
+    if (!Number.isInteger(offset) || offset < 0) {
+      throw new Error("Output offset must be a non-negative integer.");
+    }
+    if (!Number.isInteger(limit) || limit < 1) {
+      throw new Error("Output limit must be a positive integer.");
+    }
+    const record = this.get(outputId, workspaceId);
+    const text = existsSync(this.logPath(outputId))
+      ? readFileSync(this.logPath(outputId), "utf8")
+      : "";
+    const characters = Array.from(text);
+    const chunk = characters.slice(offset, offset + limit).join("");
+    const nextOffset = offset + characterLength(chunk);
+    return {
+      record,
+      text: chunk,
+      offset,
+      returnedCharacters: characterLength(chunk),
+      nextOffset,
+      complete: record.storedComplete && nextOffset >= record.characters,
+    };
+  }
+
+  readAll(outputId: string, workspaceId: string): string | undefined {
+    const record = this.get(outputId, workspaceId);
+    if (!record.storedComplete || record.status === "running") return undefined;
+    return readFileSync(this.logPath(outputId), "utf8");
+  }
+
+  cleanupExpired(): void {
+    const now = this.now().getTime();
+    for (const name of readdirSync(this.root)) {
+      if (!name.endsWith(".json")) continue;
+      const path = join(this.root, name);
+      try {
+        const record = JSON.parse(readFileSync(path, "utf8")) as StoredOutputRecord;
+        if (new Date(record.expiresAt).getTime() <= now) this.remove(record.outputId);
+      } catch {
+        rmSync(path, { force: true });
+        const outputId = name.slice(0, -".json".length);
+        if (/^out_[0-9a-f-]{36}$/.test(outputId)) {
+          rmSync(this.logPath(outputId), { force: true });
+        }
+      }
+    }
+  }
+
+  metadataPath(outputId: string): string {
+    return join(this.root, `${outputId}.json`);
+  }
+
+  logPath(outputId: string): string {
+    return join(this.root, `${outputId}.log`);
+  }
+
+  writeRecord(record: StoredOutputRecord): void {
+    const target = this.metadataPath(record.outputId);
+    const temporary = `${target}.${process.pid}.tmp`;
+    writeFileSync(temporary, JSON.stringify(record, null, 2) + "\n", "utf8");
+    renameSync(temporary, target);
+  }
+
+  expiration(createdAt: Date): Date {
+    return new Date(createdAt.getTime() + this.retentionHours * 60 * 60 * 1000);
+  }
+
+  now(): Date {
+    return this.clock();
+  }
+
+  private readRecord(outputId: string): StoredOutputRecord {
+    const path = this.metadataPath(outputId);
+    if (!existsSync(path)) throw new Error(`Unknown outputId: ${outputId}`);
+    return JSON.parse(readFileSync(path, "utf8")) as StoredOutputRecord;
+  }
+
+  private remove(outputId: string): void {
+    validateOutputId(outputId);
+    rmSync(this.metadataPath(outputId), { force: true });
+    rmSync(this.logPath(outputId), { force: true });
+  }
+}
+
+export class OutputWriter {
+  readonly outputId = `out_${randomUUID()}`;
+  private readonly createdAt: Date;
+  private readonly fileDescriptor: number;
+  private readonly hash = createHash("sha256");
+  private characters = 0;
+  private bytes = 0;
+  private newlines = 0;
+  private endsWithNewline = false;
+  private storedBytes = 0;
+  private storedComplete = true;
+  private finalRecord?: StoredOutputRecord;
+
+  constructor(
+    private readonly store: OutputStore,
+    readonly workspaceId: string,
+    readonly source: string,
+  ) {
+    this.createdAt = store.now();
+    this.fileDescriptor = openSync(store.logPath(this.outputId), "wx");
+    this.store.writeRecord(this.record("running"));
+  }
+
+  append(text: string): void {
+    if (this.finalRecord) throw new Error("Cannot append to finalized output.");
+    if (!text) return;
+    const buffer = Buffer.from(text, "utf8");
+    this.hash.update(buffer);
+    this.characters += characterLength(text);
+    this.bytes += buffer.length;
+    this.newlines += (text.match(/\n/g) ?? []).length;
+    this.endsWithNewline = text.endsWith("\n");
+
+    const remaining = this.store.maxStoredOutputBytes - this.storedBytes;
+    if (remaining <= 0) {
+      this.storedComplete = false;
+      return;
+    }
+    const stored = utf8Prefix(text, remaining);
+    if (stored !== text) this.storedComplete = false;
+    if (stored) {
+      const storedBuffer = Buffer.from(stored, "utf8");
+      writeSync(this.fileDescriptor, storedBuffer);
+      this.storedBytes += storedBuffer.length;
+    }
+  }
+
+  finalize(status: Exclude<StoredOutputStatus, "running">): StoredOutputRecord {
+    if (this.finalRecord) return this.finalRecord;
+    closeSync(this.fileDescriptor);
+    this.finalRecord = this.record(status);
+    this.store.writeRecord(this.finalRecord);
+    return this.finalRecord;
+  }
+
+  snapshot(): StoredOutputRecord {
+    if (this.finalRecord) return this.finalRecord;
+    const record = this.record("running");
+    this.store.writeRecord(record);
+    return record;
+  }
+
+  private record(status: StoredOutputStatus): StoredOutputRecord {
+    const lines = this.characters === 0
+      ? 0
+      : this.newlines + (this.endsWithNewline ? 0 : 1);
+    return {
+      schemaVersion: "devspace.output.v1",
+      outputId: this.outputId,
+      workspaceId: this.workspaceId,
+      source: this.source,
+      createdAt: this.createdAt.toISOString(),
+      expiresAt: this.store.expiration(this.createdAt).toISOString(),
+      status,
+      characters: this.characters,
+      bytes: this.bytes,
+      lines,
+      sha256: status === "running" ? undefined : this.hash.copy().digest("hex"),
+      storedBytes: this.storedBytes,
+      storedComplete: this.storedComplete,
+    };
+  }
+}

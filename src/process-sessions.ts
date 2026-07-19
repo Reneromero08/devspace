@@ -1,5 +1,8 @@
 import { spawn } from "node:child_process";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { resolveShellCommand, terminateProcessTree } from "./process-platform.js";
+import { OutputStore, type OutputWriter } from "./output-store.js";
 
 const DEFAULT_EXEC_YIELD_MS = 10_000;
 const DEFAULT_INTERACTIVE_YIELD_MS = 250;
@@ -36,12 +39,17 @@ export interface WriteStdinInput {
 
 export interface ProcessSnapshot {
   sessionId?: number;
+  outputId: string;
   output: string;
   outputTruncated: boolean;
   running: boolean;
   exitCode?: number;
   signal?: string;
   wallTimeMs: number;
+  outputCharacters: number;
+  outputBytes: number;
+  outputLines: number;
+  outputStoredCompletely: boolean;
 }
 
 interface ManagedProcess {
@@ -58,6 +66,7 @@ interface ProcessSession {
   columns: number;
   rows: number;
   buffer: HeadTailBuffer;
+  outputWriter: OutputWriter;
   running: boolean;
   exitCode?: number;
   signal?: string;
@@ -69,6 +78,7 @@ interface ProcessSession {
 interface ProcessSessionManagerOptions {
   maxBufferCharacters?: number;
   completedSessionTtlMs?: number;
+  outputStore?: OutputStore;
 }
 
 function boundedInteger(value: number | undefined, fallback: number, maximum: number): number {
@@ -215,11 +225,15 @@ export class ProcessSessionManager {
   private readonly sessions = new Map<number, ProcessSession>();
   private readonly maxBufferCharacters: number;
   private readonly completedSessionTtlMs: number;
+  private readonly outputStore: OutputStore;
   private nextSessionId = 1;
 
   constructor(options: ProcessSessionManagerOptions = {}) {
     this.maxBufferCharacters = options.maxBufferCharacters ?? DEFAULT_BUFFER_CHARACTERS;
     this.completedSessionTtlMs = options.completedSessionTtlMs ?? COMPLETED_SESSION_TTL_MS;
+    this.outputStore = options.outputStore ?? new OutputStore({
+      root: join(tmpdir(), "devspace-process-output"),
+    });
   }
 
   async start(input: StartCommandInput): Promise<ProcessSnapshot> {
@@ -230,6 +244,7 @@ export class ProcessSessionManager {
       if (input.tty && process.platform !== "win32") await this.startPty(session, input);
       else this.startPipe(session, input);
     } catch (error) {
+      session.outputWriter.finalize("aborted");
       this.sessions.delete(session.id);
       throw error;
     }
@@ -316,6 +331,10 @@ export class ProcessSessionManager {
       columns: terminalSize(input.columns, DEFAULT_COLUMNS),
       rows: terminalSize(input.rows, DEFAULT_ROWS),
       buffer: new HeadTailBuffer(this.maxBufferCharacters),
+      outputWriter: this.outputStore.createWriter(
+        input.workspaceId,
+        input.tty ? "exec_command_tty" : "exec_command",
+      ),
       running: true,
       exitPromise,
       resolveExit,
@@ -389,6 +408,7 @@ export class ProcessSessionManager {
     session.running = false;
     session.exitCode = exitCode;
     session.signal = signal;
+    session.outputWriter.finalize("complete");
     session.resolveExit();
     session.cleanupTimer = setTimeout(
       () => this.sessions.delete(session.id),
@@ -399,6 +419,7 @@ export class ProcessSessionManager {
 
   private append(session: ProcessSession, output: string): void {
     session.buffer.append(output);
+    session.outputWriter.append(output);
   }
 
   private consume(session: ProcessSession, maxOutputTokens?: number): ProcessSnapshot {
@@ -406,14 +427,20 @@ export class ProcessSessionManager {
     const maxCharacters = Math.max(256, limit * 4);
     const buffered = session.buffer.drain(maxCharacters);
 
+    const stored = session.outputWriter.snapshot();
     return {
       sessionId: session.running ? session.id : undefined,
+      outputId: stored.outputId,
       output: buffered.output,
       outputTruncated: buffered.truncated,
       running: session.running,
       exitCode: session.exitCode,
       signal: session.signal,
       wallTimeMs: Date.now() - session.startedAt,
+      outputCharacters: stored.characters,
+      outputBytes: stored.bytes,
+      outputLines: stored.lines,
+      outputStoredCompletely: stored.storedComplete,
     };
   }
 

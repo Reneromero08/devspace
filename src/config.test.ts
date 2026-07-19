@@ -16,10 +16,26 @@ assert.equal(loadConfig(baseEnv).widgets, "full");
 assert.equal(loadConfig({ ...baseEnv, DEVSPACE_WIDGETS: "changes" }).widgets, "changes");
 assert.equal(loadConfig({ ...baseEnv, DEVSPACE_WIDGETS: "full" }).widgets, "full");
 assert.equal(loadConfig({ ...baseEnv, DEVSPACE_WIDGETS: "off" }).widgets, "off");
+assert.equal(loadConfig(baseEnv).outputMode, "auto");
 assert.equal(loadConfig(baseEnv).inlineOutputCharacters, 12_000);
+assert.equal(loadConfig(baseEnv).hardInlineOutputCharacters, 500_000);
+assert.equal(loadConfig(baseEnv).outputRetentionHours, 24);
+assert.equal(loadConfig(baseEnv).maxStoredOutputBytes, 100 * 1024 * 1024);
+assert.equal(
+  loadConfig({ ...baseEnv, DEVSPACE_OUTPUT_MODE: "full" }).outputMode,
+  "full",
+);
 assert.equal(
   loadConfig({ ...baseEnv, DEVSPACE_INLINE_OUTPUT_CHARACTERS: "4096" }).inlineOutputCharacters,
   4096,
+);
+assert.equal(
+  loadConfig({
+    ...baseEnv,
+    DEVSPACE_INLINE_OUTPUT_CHARACTERS: "4096",
+    DEVSPACE_HARD_INLINE_OUTPUT_CHARACTERS: "8192",
+  }).hardInlineOutputCharacters,
+  8192,
 );
 assert.equal(loadConfig(baseEnv).toolMode, "minimal");
 assert.equal(loadConfig({ ...baseEnv, DEVSPACE_TOOL_MODE: "minimal" }).toolMode, "minimal");
@@ -68,6 +84,18 @@ assert.throws(
 assert.throws(
   () => loadConfig({ ...baseEnv, DEVSPACE_INLINE_OUTPUT_CHARACTERS: "0" }),
   /Invalid DEVSPACE_INLINE_OUTPUT_CHARACTERS: 0/,
+);
+assert.throws(
+  () => loadConfig({ ...baseEnv, DEVSPACE_OUTPUT_MODE: "unlimited" }),
+  /Invalid DEVSPACE_OUTPUT_MODE: unlimited/,
+);
+assert.throws(
+  () => loadConfig({
+    ...baseEnv,
+    DEVSPACE_INLINE_OUTPUT_CHARACTERS: "1000",
+    DEVSPACE_HARD_INLINE_OUTPUT_CHARACTERS: "500",
+  }),
+  /cannot exceed/,
 );
 
 assert.deepEqual(loadConfig(baseEnv).logging, {
@@ -171,7 +199,11 @@ writeFileSync(
     port: 8787,
     allowedRoots: [process.cwd()],
     publicBaseUrl: "https://devspace.example.com",
+    outputMode: "preview",
     inlineOutputCharacters: 8192,
+    hardInlineOutputCharacters: 65536,
+    outputRetentionHours: 48,
+    maxStoredOutputBytes: 2097152,
     subagents: true,
   }),
 );
@@ -186,7 +218,11 @@ const fileConfig = loadConfig({ DEVSPACE_CONFIG_DIR: configDir });
 assert.equal(fileConfig.port, 8787);
 assert.equal(fileConfig.oauth.ownerToken, "persisted-owner-token-long-enough");
 assert.equal(fileConfig.publicBaseUrl, "https://devspace.example.com");
+assert.equal(fileConfig.outputMode, "preview");
 assert.equal(fileConfig.inlineOutputCharacters, 8192);
+assert.equal(fileConfig.hardInlineOutputCharacters, 65536);
+assert.equal(fileConfig.outputRetentionHours, 48);
+assert.equal(fileConfig.maxStoredOutputBytes, 2097152);
 assert.equal(fileConfig.subagents, true);
 assert.deepEqual(fileConfig.allowedHosts, [
   "localhost",
