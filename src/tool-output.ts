@@ -211,7 +211,7 @@ export function outputReceiptText(
     parts.push(
       options.storedComplete === false
         ? `Output reference ${options.outputId} is incomplete because the storage ceiling was reached.`
-        : `Full output reference: ${options.outputId}.`,
+        : `Full output reference: ${options.outputId}. Ask ChatGPT to 'continue the saved output', 'show the next chunk', or 'show the complete saved output in chunks'.`,
     );
   }
   return parts.join(" ");

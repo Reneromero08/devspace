@@ -141,6 +141,41 @@ DevSpace gives ChatGPT tools to:
 - discover local agent skills from your skill folders
 - show tool cards and optional change summaries in ChatGPT Apps-compatible hosts
 
+## Controlling Command Output in ChatGPT
+
+You do not need to know tool arguments or edit a configuration file. Tell
+ChatGPT what you want in ordinary language. The selected mode persists across
+later tools, workspaces, chats, and DevSpace restarts until you change it again:
+
+| Say this to ChatGPT | What DevSpace does |
+| --- | --- |
+| `Set DevSpace to auto.` or `Run normally.` | Uses adaptive behavior: complete short output and bounded previews for large output. |
+| `Set DevSpace to full.` | Makes later reads and commands request complete inline output up to the hard safety ceiling. |
+| `Set DevSpace to preview.` | Makes later reads and commands show a bounded beginning/end preview while preserving complete command output. |
+| `Set DevSpace to metadata.` or `Run quietly.` | Makes later tools return status, sizes, hashes, and output references without the normal output body. |
+| `What output mode is DevSpace using?` | Reports the active persistent mode and configured ceilings. |
+| `Continue the saved output.` or `Show the next chunk.` | Retrieves another bounded range from a preserved result. |
+| `Show the complete saved output in chunks.` | Continues retrieving until the preserved result is complete. |
+| `Show the complete output for this command only.` | Uses a one-call override without changing the persistent mode. |
+
+DevSpace supports both full MCP hosts and frozen five-tool ChatGPT app snapshots.
+Full MCP hosts use the dedicated `set_output_mode`, `get_output_mode`, and
+`read_output` actions. Five-tool hosts use the already-approved `read` and
+`write` actions with DevSpace virtual paths; `open_workspace` returns the exact
+routing instructions automatically, so users still speak only in ordinary
+language. For a one-command override, DevSpace recognizes leading
+`DEVSPACE_OUTPUT_MODE=<mode>` and optional
+`DEVSPACE_MAX_INLINE_CHARACTERS=<number>` control assignments and removes them
+before executing the command.
+
+The expandable workspace card provides **Auto**, **Full**, **Preview**, and
+**Metadata** buttons even when the host does not expose dedicated setting
+actions. When DevSpace abbreviates a command result, it explicitly says whether
+the full output was preserved and provides an output reference. You can then ask
+ChatGPT to continue it without rerunning the command. See
+[Output Modes and ChatGPT UX](docs/output-modes-and-chatgpt-ux.md) for the full
+behavior and configuration reference.
+
 ## Mental Model
 
 DevSpace is remote access to selected local folders.

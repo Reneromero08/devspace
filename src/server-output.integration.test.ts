@@ -73,6 +73,8 @@ async function openWorkspace(client: Client, root: string): Promise<string> {
   })) as ToolResult;
   const workspaceId = opened.structuredContent?.workspaceId;
   assert.equal(typeof workspaceId, "string");
+  assert.match(resultText(opened), /devspace:\/\/settings\/output-mode/);
+  assert.match(resultText(opened), /devspace:\/\/outputs\/<outputId>/);
   return workspaceId as string;
 }
 
@@ -96,6 +98,31 @@ async function readCompleteOutput(
   throw new Error("Stored output did not complete within 100 chunks.");
 }
 
+async function readCompleteOutputWithFiveTools(
+  client: Client,
+  workspaceId: string,
+  outputId: string,
+): Promise<string> {
+  let offset = 1;
+  let reconstructed = "";
+  for (let request = 0; request < 100; request += 1) {
+    const result = (await client.callTool({
+      name: "read",
+      arguments: {
+        workspaceId,
+        path: `devspace://outputs/${outputId}`,
+        offset,
+        limit: 7_000,
+      },
+    })) as ToolResult;
+    reconstructed += resultText(result);
+    const structured = result.structuredContent ?? {};
+    offset = Number(structured.nextOffset);
+    if (structured.complete === true) return reconstructed;
+  }
+  throw new Error("Five-tool stored output did not complete within 100 chunks.");
+}
+
 const workspaceRoot = mkdtempSync(join(tmpdir(), "devspace-mcp-workspace-test-"));
 writeFileSync(join(workspaceRoot, "README.md"), "integration fixture\n", "utf8");
 const node = process.platform === "win32"
@@ -111,14 +138,88 @@ const command = `${node} -e "process.stdout.write('MCP_BEGIN\\n' + 'x'.repeat(50
     const tools = await client.listTools();
     const names = new Set(tools.tools.map((tool) => tool.name));
     assert.equal(names.has("bash"), true);
+    assert.equal(names.has("get_output_mode"), true);
+    assert.equal(names.has("set_output_mode"), true);
     assert.equal(names.has("read_output"), true);
     const bashSchema = tools.tools.find((tool) => tool.name === "bash")?.inputSchema as {
       properties?: Record<string, unknown>;
     };
     assert.ok(bashSchema.properties?.outputMode);
     assert.ok(bashSchema.properties?.maxInlineCharacters);
+    for (const toolName of ["get_output_mode", "set_output_mode", "read_output"]) {
+      const tool = tools.tools.find((entry) => entry.name === toolName) as {
+        _meta?: { ui?: { visibility?: string[] } };
+      } | undefined;
+      assert.deepEqual(tool?._meta?.ui?.visibility, ["model", "app"]);
+    }
+
+    const currentMode = (await client.callTool({
+      name: "get_output_mode",
+      arguments: {},
+    })) as ToolResult;
+    assert.equal(currentMode.structuredContent?.mode, "auto");
 
     const workspaceId = await openWorkspace(client, workspaceRoot);
+
+    const fiveToolSetFull = (await client.callTool({
+      name: "write",
+      arguments: {
+        workspaceId,
+        path: "devspace://settings/output-mode",
+        content: "full",
+      },
+    })) as ToolResult;
+    assert.match(resultText(fiveToolSetFull), /changed from auto to full/);
+
+    const fiveToolGetFull = (await client.callTool({
+      name: "read",
+      arguments: {
+        workspaceId,
+        path: "devspace://settings/output-mode",
+      },
+    })) as ToolResult;
+    assert.match(resultText(fiveToolGetFull), /Current DevSpace output mode: full/);
+    assert.equal(fiveToolGetFull.structuredContent?.mode, "full");
+
+    const inheritedFull = (await client.callTool({
+      name: "bash",
+      arguments: { workspaceId, command },
+    })) as ToolResult;
+    assert.equal(inheritedFull.structuredContent?.outputModeRequested, "full");
+    assert.equal(inheritedFull.structuredContent?.outputModeApplied, "full");
+    assert.equal(resultText(inheritedFull), expected);
+
+    const fiveToolSetAuto = (await client.callTool({
+      name: "write",
+      arguments: {
+        workspaceId,
+        path: "devspace://settings/output-mode",
+        content: "auto",
+      },
+    })) as ToolResult;
+    assert.match(resultText(fiveToolSetAuto), /changed from full to auto/);
+
+    const oneCommandFull = (await client.callTool({
+      name: "bash",
+      arguments: {
+        workspaceId,
+        command:
+          `DEVSPACE_OUTPUT_MODE=full DEVSPACE_MAX_INLINE_CHARACTERS=1000 ${command}`,
+      },
+    })) as ToolResult;
+    assert.equal(oneCommandFull.structuredContent?.outputModeRequested, "full");
+    assert.equal(oneCommandFull.structuredContent?.outputModeApplied, "full");
+    assert.equal(resultText(oneCommandFull), expected);
+
+    const modeAfterOverride = (await client.callTool({
+      name: "read",
+      arguments: {
+        workspaceId,
+        path: "devspace://settings/output-mode",
+      },
+    })) as ToolResult;
+    assert.match(resultText(modeAfterOverride), /Current DevSpace output mode: auto/);
+
     const preview = (await client.callTool({
       name: "bash",
       arguments: {
@@ -138,6 +239,10 @@ const command = `${node} -e "process.stdout.write('MCP_BEGIN\\n' + 'x'.repeat(50
     assert.match(outputId, /^out_/);
     assert.equal(
       await readCompleteOutput(client, workspaceId, outputId),
+      expected,
+    );
+    assert.equal(
+      await readCompleteOutputWithFiveTools(client, workspaceId, outputId),
       expected,
     );
 
@@ -178,6 +283,45 @@ const command = `${node} -e "process.stdout.write('MCP_BEGIN\\n' + 'x'.repeat(50
     );
   } finally {
     await close();
+  }
+}
+
+{
+  const stateDir = mkdtempSync(join(tmpdir(), "devspace-mcp-output-mode-state-"));
+  const first = await connectedClient(workspaceRoot, stateDir, "minimal");
+  try {
+    const changed = (await first.client.callTool({
+      name: "set_output_mode",
+      arguments: { mode: "full" },
+    })) as ToolResult;
+    assert.equal(changed.structuredContent?.mode, "full");
+    assert.equal(changed.structuredContent?.source, "persistent");
+  } finally {
+    await first.close();
+  }
+
+  const restarted = await connectedClient(workspaceRoot, stateDir, "minimal");
+  try {
+    const current = (await restarted.client.callTool({
+      name: "get_output_mode",
+      arguments: {},
+    })) as ToolResult;
+    assert.equal(current.structuredContent?.mode, "full");
+    assert.equal(current.structuredContent?.source, "persistent");
+
+    const workspaceId = await openWorkspace(restarted.client, workspaceRoot);
+    const inherited = (await restarted.client.callTool({
+      name: "bash",
+      arguments: {
+        workspaceId,
+        command,
+      },
+    })) as ToolResult;
+    assert.equal(inherited.structuredContent?.outputModeRequested, "full");
+    assert.equal(inherited.structuredContent?.outputModeApplied, "full");
+    assert.equal(resultText(inherited), expected);
+  } finally {
+    await restarted.close();
   }
 }
 
@@ -248,6 +392,26 @@ const command = `${node} -e "process.stdout.write('MCP_BEGIN\\n' + 'x'.repeat(50
     assert.ok(Array.from(widgetText).length <= 1_000);
     assert.match(widgetText, /^MCP_BEGIN\n/);
     assert.match(widgetText, /\nMCP_END\n$/);
+
+    const metadata = (await client.callTool({
+      name: "bash",
+      arguments: {
+        workspaceId,
+        command,
+        outputMode: "metadata",
+      },
+    })) as ToolResult;
+    const metadataCard = (metadata._meta?.card ?? {}) as {
+      payload?: { content?: Array<{ type?: string; text?: string }> };
+    };
+    const metadataWidgetText =
+      metadataCard.payload?.content
+        ?.filter((item) => item.type === "text")
+        .map((item) => item.text ?? "")
+        .join("\n") ?? "";
+    assert.doesNotMatch(metadataWidgetText, /MCP_BEGIN/);
+    assert.match(metadataWidgetText, /Full output reference: out_/);
+    assert.ok(Array.from(metadataWidgetText).length < 1_000);
   } finally {
     await close();
   }

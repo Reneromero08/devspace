@@ -95,13 +95,48 @@ making the local log the conversation transcript.
 | `preview` | Return a bounded head/tail preview and preserve the complete output under an `outputId`. |
 | `metadata` | Return only status, size, digest, retention metadata, and an `outputId`. |
 
-`bash`, `exec_command`, and `write_stdin` accept optional per-call fields:
+Full MCP hosts expose persistent UX actions:
+
+```text
+get_output_mode
+set_output_mode
+read_output
+```
+
+`set_output_mode` changes the active default immediately and stores it in
+`<stateDir>/output-mode.json`. It survives later workspaces, chats, and server restarts.
+The configured `outputMode` below is the initial fallback when no persistent selection
+exists.
+
+Hosts limited to the original five DevSpace tools use virtual paths through the existing
+`read` and `write` actions. These paths are intercepted by DevSpace and are not real
+filesystem locations:
+
+```text
+devspace://settings/output-mode
+devspace://outputs/<outputId>
+```
+
+Write one of `auto`, `full`, `preview`, or `metadata` to the settings path to change the
+persistent mode. Read the same path to report it. Read a virtual output path to retrieve
+preserved command output; for that path only, `offset` is a 1-based character offset and
+`limit` is a character count.
+
+`bash`, `exec_command`, and `write_stdin` accept optional per-call fields in full MCP
+hosts:
 
 ```json
 {
   "outputMode": "preview",
   "maxInlineCharacters": 20000
 }
+```
+
+A five-tool host can apply the same override to one `bash` command by prefixing the
+command string. DevSpace removes these assignments before shell execution:
+
+```text
+DEVSPACE_OUTPUT_MODE=preview DEVSPACE_MAX_INLINE_CHARACTERS=20000 <command>
 ```
 
 The per-call ceiling cannot exceed the server hard ceiling. When the output is stored,
@@ -119,11 +154,12 @@ Retrieve stored output in bounded character chunks:
 }
 ```
 
-The `read_output` response returns `nextOffset` and `complete`, so clients can reconstruct
-the full output and verify its digest without asking for one enormous MCP result.
-Output IDs are bound to the workspace that created them.
+The dedicated `read_output` action and the five-tool virtual `read` route both return
+`nextOffset` and `complete`, so clients can reconstruct the full output and verify its
+digest without asking for one enormous MCP result. Output IDs are bound to the workspace
+that created them.
 
-Persist defaults in `~/.devspace/config.json`:
+Configure initial defaults in `~/.devspace/config.json`:
 
 ```json
 {
@@ -135,8 +171,10 @@ Persist defaults in `~/.devspace/config.json`:
 }
 ```
 
-Equivalent environment variables are listed above. Stored logs live under the configured
-DevSpace state directory in `outputs/`. If an individual result exceeds
+Equivalent environment variables are listed above. A mode selected through the dedicated
+action or five-tool virtual settings path takes precedence at runtime and is reported by
+either `get_output_mode` or the virtual settings read. Stored logs live under the
+configured DevSpace state directory in `outputs/`. If an individual result exceeds
 `maxStoredOutputBytes`, DevSpace records `outputStoredCompletely: false` rather than
 silently claiming that the complete output is available.
 
@@ -146,6 +184,9 @@ preferred way to narrow large inspection results.
 
 When widgets are set to `changes` or `off`, text-heavy tools omit unused card payloads
 instead of sending another preview to the UI.
+
+See [`output-modes-and-chatgpt-ux.md`](output-modes-and-chatgpt-ux.md) for natural-language
+selection rules, ChatGPT behavior, `read_output`, and calibration.
 
 ## Widgets
 

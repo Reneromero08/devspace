@@ -2,6 +2,9 @@ import type { App } from "@modelcontextprotocol/ext-apps";
 
 export type ToolName =
   | "open_workspace"
+  | "get_output_mode"
+  | "set_output_mode"
+  | "read_output"
   | "show_changes"
   | "apply_patch"
   | "exec_command"
@@ -66,6 +69,9 @@ export interface ToolPayload {
 export function isToolName(value: unknown): value is ToolName {
   return (
     value === "open_workspace" ||
+    value === "get_output_mode" ||
+    value === "set_output_mode" ||
+    value === "read_output" ||
     value === "show_changes" ||
     value === "apply_patch" ||
     value === "exec_command" ||
@@ -82,6 +88,14 @@ export function isToolName(value: unknown): value is ToolName {
 
 export function isReadTool(tool: ToolName): boolean {
   return tool === "read";
+}
+
+export function isOutputModeTool(tool: ToolName): boolean {
+  return tool === "get_output_mode" || tool === "set_output_mode";
+}
+
+export function isStoredOutputTool(tool: ToolName): boolean {
+  return tool === "read_output";
 }
 
 export function isWriteTool(tool: ToolName): boolean {
@@ -134,15 +148,7 @@ export function summaryNumber(
 
 export function isExpandableCard(card: ToolResultCard): boolean {
   if (card.tool === "open_workspace") {
-    return (
-      Number(card.summary?.agentsFiles ?? 0) > 0 ||
-      Number(card.summary?.skills ?? 0) > 0 ||
-      Number(card.summary?.skillDiagnostics ?? 0) > 0 ||
-      Boolean(card.agentsFiles?.length) ||
-      Boolean(card.availableAgentsFiles?.length) ||
-      Boolean(card.skills?.length) ||
-      Boolean(card.skillDiagnostics?.length)
-    );
+    return true;
   }
 
   if (isReviewTool(card.tool)) return Boolean(card.files?.length || card.payload?.patch);

@@ -8,6 +8,7 @@ import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import {
   isEditTool,
   isExpandableCard,
+  isOutputModeTool,
   isPatchTool,
   isReadTool,
   isReviewTool,
@@ -62,34 +63,11 @@ async function boot(): Promise<void> {
   render();
 
   app = new App(
-    { name: "devspace-tool-cards", version: "0.4.0" },
+    { name: "devspace-tool-cards", version: "1.1.0-fork.1" },
     {},
   );
 
-  app.ontoolresult = (result) => {
-    const structuredContent = getStructuredContent<Partial<ToolResultCard>>(result);
-    const metaCard = cardFromMeta(result);
-    const structured = metaCard
-      ? { ...structuredContent, ...metaCard }
-      : structuredContent;
-    const tool = toolNameFromMeta(result);
-
-    if (!tool || !isToolResultCard(structured)) {
-      card = null;
-      expanded = false;
-      reviewFilesExpanded = false;
-      errorMessage = "No result card is available for this tool result.";
-      render();
-      return;
-    }
-
-    const nextCard = { ...structured, tool };
-    card = nextCard;
-    expanded = isReviewTool(tool) && isExpandableCard(nextCard);
-    reviewFilesExpanded = false;
-    errorMessage = null;
-    render();
-  };
+  app.ontoolresult = handleToolResult;
 
   app.onhostcontextchanged = (ctx) => {
     hostContext = {
@@ -117,6 +95,35 @@ async function boot(): Promise<void> {
       : String(connectError);
   }
 
+  render();
+}
+
+function handleToolResult(result: CallToolResult): void {
+  const structuredContent = getStructuredContent<Partial<ToolResultCard>>(result);
+  const metaCard = cardFromMeta(result);
+  const structured = metaCard
+    ? { ...structuredContent, ...metaCard }
+    : structuredContent;
+  const tool = toolNameFromMeta(result);
+
+  if (!tool || !isToolResultCard(structured)) {
+    card = null;
+    expanded = false;
+    reviewFilesExpanded = false;
+    errorMessage = "No result card is available for this tool result.";
+    render();
+    return;
+  }
+
+  const nextCard = { ...structured, tool };
+  card = nextCard;
+  expanded =
+    (isReviewTool(tool) || isOutputModeTool(tool)) &&
+    isExpandableCard(nextCard);
+  reviewFilesExpanded = false;
+  errorMessage = result.isError
+    ? payloadText(nextCard.payload) || "The tool returned an error."
+    : null;
   render();
 }
 
@@ -226,7 +233,12 @@ async function renderPayloadIfNeeded(): Promise<void> {
   }
 
   if (card.tool === "open_workspace") {
-    renderPrePayload(target, workspacePayloadText(card), "open_workspace");
+    renderWorkspacePayload(target, card);
+    return;
+  }
+
+  if (isOutputModeTool(card.tool)) {
+    renderOutputModePayload(target, card);
     return;
   }
 
@@ -292,6 +304,127 @@ async function renderPayloadIfNeeded(): Promise<void> {
   }
 
   renderPrePayload(target, text, card.tool);
+}
+
+function renderWorkspacePayload(
+  container: HTMLElement,
+  workspaceCard: ToolResultCard,
+): void {
+  unmountCurrentPayload();
+  const wrapper = element("div", { className: "workspace-controls-panel" });
+  wrapper.append(
+    element("pre", {
+      className: "text-payload open_workspace",
+      text: workspacePayloadText(workspaceCard),
+    }),
+  );
+  wrapper.append(
+    createOutputModeControls(
+      currentOutputMode(workspaceCard),
+      workspaceCard.workspaceId,
+    ),
+  );
+  container.replaceChildren(wrapper);
+}
+
+function renderOutputModePayload(
+  container: HTMLElement,
+  modeCard: ToolResultCard,
+): void {
+  unmountCurrentPayload();
+  const wrapper = element("div", { className: "output-mode-panel" });
+  const explanation = payloadText(modeCard.payload);
+  if (explanation) {
+    wrapper.append(element("p", { className: "output-mode-status", text: explanation }));
+  }
+  wrapper.append(
+    createOutputModeControls(
+      currentOutputMode(modeCard),
+      modeCard.workspaceId,
+    ),
+  );
+  container.replaceChildren(wrapper);
+}
+
+function currentOutputMode(
+  modeCard: ToolResultCard,
+): "auto" | "full" | "preview" | "metadata" | undefined {
+  const candidate = modeCard.summary?.mode ?? modeCard.summary?.outputMode;
+  return candidate === "auto" ||
+    candidate === "full" ||
+    candidate === "preview" ||
+    candidate === "metadata"
+    ? candidate
+    : undefined;
+}
+
+function createOutputModeControls(
+  currentMode: "auto" | "full" | "preview" | "metadata" | undefined,
+  workspaceId?: string,
+): HTMLElement {
+  const controls = element("div", {
+    className: "output-mode-controls",
+  });
+  const modes = ["auto", "full", "preview", "metadata"] as const;
+  const labels: Record<(typeof modes)[number], string> = {
+    auto: "Auto",
+    full: "Full",
+    preview: "Preview",
+    metadata: "Metadata",
+  };
+
+  for (const mode of modes) {
+    const modeButton = element("button", {
+      className: `output-mode-button ${currentMode === mode ? "active" : ""}`,
+      type: "button",
+      text: labels[mode],
+      disabled: currentMode === mode,
+    });
+    modeButton.setAttribute("aria-pressed", String(currentMode === mode));
+    modeButton.addEventListener("click", () => {
+      void setOutputModeFromCard(mode, controls, workspaceId);
+    });
+    controls.append(modeButton);
+  }
+
+  return controls;
+}
+
+async function setOutputModeFromCard(
+  mode: "auto" | "full" | "preview" | "metadata",
+  controls: HTMLElement,
+  workspaceId?: string,
+): Promise<void> {
+  if (!app) return;
+  const buttons = Array.from(
+    controls.querySelectorAll<HTMLButtonElement>("button"),
+  );
+  for (const button of buttons) button.disabled = true;
+  controls.setAttribute("aria-busy", "true");
+
+  try {
+    const result = workspaceId
+      ? await app.callServerTool({
+          name: "write",
+          arguments: {
+            workspaceId,
+            path: "devspace://settings/output-mode",
+            content: mode,
+          },
+        })
+      : await app.callServerTool({
+          name: "set_output_mode",
+          arguments: { mode },
+        });
+    handleToolResult(result);
+  } catch (toolError) {
+    errorMessage = toolError instanceof Error
+      ? toolError.message
+      : "Unable to change the output mode.";
+    render();
+  } finally {
+    controls.removeAttribute("aria-busy");
+  }
 }
 
 function shouldUseHeavyPayload(card: ToolResultCard): boolean {

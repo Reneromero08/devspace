@@ -5,6 +5,9 @@ import { getToolDisplay, getToolHeaderSummary } from "./tool-display.js";
 
 const displayCases: Array<[ToolResultCard, { title: string; tone: string }]> = [
   [{ tool: "open_workspace", root: "/tmp/project" }, { title: "Opened workspace", tone: "workspace" }],
+  [{ tool: "get_output_mode", summary: { mode: "auto" } }, { title: "Output mode", tone: "settings" }],
+  [{ tool: "set_output_mode", summary: { mode: "full" } }, { title: "Changed output mode", tone: "settings" }],
+  [{ tool: "read_output", summary: { outputId: "out_1" } }, { title: "Read saved output", tone: "read" }],
   [{ tool: "read", path: "src/read.ts" }, { title: "Read file", tone: "read" }],
   [{ tool: "write", path: "src/write.ts" }, { title: "Wrote file", tone: "write" }],
   [{ tool: "edit", path: "src/edit.ts" }, { title: "Edited file", tone: "edit" }],
@@ -91,9 +94,25 @@ assert.deepEqual(
 assert.deepEqual(
   getToolHeaderSummary({
     tool: "open_workspace",
-    summary: { mode: "worktree", agentsFiles: 1, skills: 4 },
+    summary: { mode: "worktree", outputMode: "full", agentsFiles: 1, skills: 4 },
   }),
-  { kind: "text", text: "worktree · 1 instruction · 4 skills" },
+  { kind: "text", text: "worktree · full output · 1 instruction · 4 skills" },
+);
+
+assert.deepEqual(
+  getToolHeaderSummary({
+    tool: "get_output_mode",
+    summary: { mode: "full", source: "persistent" },
+  }),
+  { kind: "text", text: "full · persistent" },
+);
+
+assert.deepEqual(
+  getToolHeaderSummary({
+    tool: "read_output",
+    summary: { returnedCharacters: 12000, complete: false },
+  }),
+  { kind: "text", text: "12000 characters · more available" },
 );
 
 assert.deepEqual(

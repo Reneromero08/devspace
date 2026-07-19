@@ -43,6 +43,7 @@ import {
 } from "./mcp-sessions.js";
 import { ProcessSessionManager, type ProcessSnapshot } from "./process-sessions.js";
 import { OutputStore, type StoredOutputRecord } from "./output-store.js";
+import { OutputModeStore } from "./output-mode-store.js";
 import { createReviewCheckpointManager } from "./review-checkpoints.js";
 import { shutdownHttpServer } from "./server-shutdown.js";
 import { formatPathForPrompt } from "./skills.js";
@@ -119,21 +120,19 @@ type ToolWidgetKind =
   | "search"
   | "directory"
   | "shell"
+  | "output"
+  | "settings"
   | "show_changes";
 
 interface ToolDefinitionMeta extends Record<string, unknown> {
   ui: {
-    resourceUri: string;
-    visibility: ["model"];
+    resourceUri?: string;
+    visibility: Array<"model" | "app">;
   };
 }
 
-type EmptyToolDefinitionMeta = Record<string, unknown> & {
-  "ui/resourceUri"?: string;
-};
-
 interface ToolWidgetDescriptorMeta {
-  _meta: ToolDefinitionMeta | EmptyToolDefinitionMeta;
+  _meta: ToolDefinitionMeta;
 }
 
 function shouldAttachWidget(mode: WidgetMode, kind: ToolWidgetKind): boolean {
@@ -150,14 +149,15 @@ function shouldAttachWidget(mode: WidgetMode, kind: ToolWidgetKind): boolean {
 function toolWidgetDescriptorMeta(
   config: ServerConfig,
   kind: ToolWidgetKind,
+  appCallable = false,
 ): ToolWidgetDescriptorMeta {
-  if (!shouldAttachWidget(config.widgets, kind)) return { _meta: {} };
-
   return {
     _meta: {
       ui: {
-        resourceUri: WORKSPACE_APP_URI,
-        visibility: ["model"],
+        ...(shouldAttachWidget(config.widgets, kind)
+          ? { resourceUri: WORKSPACE_APP_URI }
+          : {}),
+        visibility: appCallable ? ["model", "app"] : ["model"],
       },
     },
   };
@@ -176,6 +176,8 @@ function toolResultMeta(
 
 const toolNames = {
   openWorkspace: "open_workspace",
+  getOutputMode: "get_output_mode",
+  setOutputMode: "set_output_mode",
   read: "read",
   readOutput: "read_output",
   write: "write",
@@ -185,6 +187,71 @@ const toolNames = {
   ls: "ls",
   shell: "bash",
 } as const;
+
+const OUTPUT_MODE_CONTROL_PATH = "devspace://settings/output-mode";
+const STORED_OUTPUT_PATH_PREFIX = "devspace://outputs/";
+const outputModeValueSchema = z.enum([
+  "auto",
+  "full",
+  "preview",
+  "metadata",
+]);
+
+function isOutputModeControlPath(path: string): boolean {
+  return path.trim().toLowerCase() === OUTPUT_MODE_CONTROL_PATH;
+}
+
+function storedOutputIdFromVirtualPath(path: string): string | undefined {
+  if (!path.startsWith(STORED_OUTPUT_PATH_PREFIX)) return undefined;
+  const outputId = decodeURIComponent(path.slice(STORED_OUTPUT_PATH_PREFIX.length));
+  return outputId.length > 0 && !outputId.includes("/") ? outputId : undefined;
+}
+
+interface ShellCommandCompatibilityControls {
+  command: string;
+  outputMode?: OutputMode;
+  maxInlineCharacters?: number;
+}
+
+function extractShellCommandCompatibilityControls(
+  command: string,
+): ShellCommandCompatibilityControls {
+  let remaining = command;
+  let outputMode: OutputMode | undefined;
+  let maxInlineCharacters: number | undefined;
+
+  while (true) {
+    const assignment = remaining.match(
+      /^(DEVSPACE_OUTPUT_MODE|DEVSPACE_MAX_INLINE_CHARACTERS)=([^\s]+)\s+/,
+    );
+    if (!assignment) break;
+    const [, key, rawValue] = assignment;
+    remaining = remaining.slice(assignment[0].length);
+    if (key === "DEVSPACE_OUTPUT_MODE") {
+      const parsedMode = outputModeValueSchema.safeParse(rawValue.toLowerCase());
+      if (!parsedMode.success) {
+        throw new Error(
+          "DEVSPACE_OUTPUT_MODE must be auto, full, preview, or metadata.",
+        );
+      }
+      outputMode = parsedMode.data;
+      continue;
+    }
+    const parsedLimit = Number(rawValue);
+    if (!Number.isInteger(parsedLimit) || parsedLimit < 1) {
+      throw new Error(
+        "DEVSPACE_MAX_INLINE_CHARACTERS must be a positive integer.",
+      );
+    }
+    maxInlineCharacters = parsedLimit;
+  }
+
+  return {
+    command: remaining,
+    outputMode,
+    maxInlineCharacters,
+  };
+}
 
 interface ToolLogFields {
   tool: string;
@@ -203,9 +270,11 @@ function serverInstructions(config: ServerConfig): string {
     config.widgets === "changes"
       ? " If the turn successfully modifies files by creating, editing, overwriting, deleting, moving, or applying patches, call show_changes exactly once for that workspace after the final related file change and before your final response so the user can inspect the aggregate diff for that turn. Do not call it after every individual file change; do not skip it because individual file-change tools already returned diffs."
       : "";
+  const outputModeInstruction =
+    ` Treat output mode as a persistent DevSpace user setting. Prefer ${toolNames.setOutputMode} and ${toolNames.getOutputMode} when those actions are available. In hosts that expose only the original five DevSpace tools, set the mode by calling ${toolNames.write} with path ${OUTPUT_MODE_CONTROL_PATH} and content auto, full, preview, or metadata; read the active mode by calling ${toolNames.read} with that same virtual path. Natural language mappings: complete, full, untruncated, or all output means full; preview, concise, bounded, or do not flood the chat means preview; quiet, status only, hashes only, or metadata only means metadata; normal or default behavior means auto. Later read and command calls inherit the active setting. For a one-command override in a five-tool host, prefix the bash command with DEVSPACE_OUTPUT_MODE=<mode> and optionally DEVSPACE_MAX_INLINE_CHARACTERS=<positive integer>; DevSpace strips those control assignments before execution. If a result includes an outputId, prefer ${toolNames.readOutput}; in five-tool hosts call ${toolNames.read} with path ${STORED_OUTPUT_PATH_PREFIX}<outputId>, using offset as a 1-based character offset and limit as a character count. Do not automatically reconstruct a large result when the bounded view is sufficient.`;
 
   if (config.toolMode === "codex") {
-    return `Use DevSpace as a local coding workspace. Call ${toolNames.openWorkspace} once per project folder or worktree and reuse its workspaceId. Use ${toolNames.read} for direct file reads, apply_patch for all file modifications, exec_command for inspection, tests, builds, and other commands, write_stdin to poll or interact with running processes, and ${toolNames.readOutput} to retrieve stored command output in bounded chunks. Follow instructions returned by ${toolNames.openWorkspace}; read applicable instruction and skill files before working in their scope.${showChangesInstruction}`;
+    return `Use DevSpace as a local coding workspace. Call ${toolNames.openWorkspace} once per project folder or worktree and reuse its workspaceId. Use ${toolNames.read} for direct file reads, apply_patch for all file modifications, exec_command for inspection, tests, builds, and other commands, write_stdin to poll or interact with running processes, and ${toolNames.readOutput} to retrieve stored command output in bounded chunks. Follow instructions returned by ${toolNames.openWorkspace}; read applicable instruction and skill files before working in their scope.${outputModeInstruction}${showChangesInstruction}`;
   }
 
   const inspection = config.toolMode !== "full"
@@ -218,7 +287,7 @@ function serverInstructions(config: ServerConfig): string {
 
   const agentsMd = `Follow instructions returned by ${toolNames.openWorkspace}. Before working under a path listed in availableAgentsFiles, use ${toolNames.read} to inspect that instruction file and follow it. `;
 
-  return `Use DevSpace as a local coding workspace. Call ${toolNames.openWorkspace} once per project folder or worktree to obtain a workspaceId. Reuse that same workspaceId for all later file, search, edit, write, show-changes, and shell tools in that folder; do not call ${toolNames.openWorkspace} again unless switching folders/worktrees, changing checkout/worktree mode, the workspaceId is rejected as unknown, or the user explicitly asks to reopen. ${agentsMd}${skills}${inspection}Prefer ${toolNames.edit} for targeted modifications, ${toolNames.write} only for new files or complete rewrites, and ${toolNames.shell} for tests, builds, git inspection, package scripts, and commands that are better executed by the shell. Use ${toolNames.readOutput} to retrieve stored shell output in bounded chunks. Do not create or modify files with ${toolNames.shell}; avoid shell redirection, heredocs, tee, sed -i, perl -i, node/python/ruby scripts, or any command whose purpose is to write project files.${showChangesInstruction}`;
+  return `Use DevSpace as a local coding workspace. Call ${toolNames.openWorkspace} once per project folder or worktree to obtain a workspaceId. Reuse that same workspaceId for all later file, search, edit, write, show-changes, and shell tools in that folder; do not call ${toolNames.openWorkspace} again unless switching folders/worktrees, changing checkout/worktree mode, the workspaceId is rejected as unknown, or the user explicitly asks to reopen. ${agentsMd}${skills}${inspection}Prefer ${toolNames.edit} for targeted modifications, ${toolNames.write} only for new files or complete rewrites, and ${toolNames.shell} for tests, builds, git inspection, package scripts, and commands that are better executed by the shell. Use ${toolNames.readOutput} to retrieve stored shell output in bounded chunks. Do not create or modify files with ${toolNames.shell}; avoid shell redirection, heredocs, tee, sed -i, perl -i, node/python/ruby scripts, or any command whose purpose is to write project files.${outputModeInstruction}${showChangesInstruction}`;
 }
 
 function formatVisibleAgent(agent: {
@@ -252,6 +321,16 @@ function resultOutputSchema(extra: z.ZodRawShape = {}): z.ZodRawShape {
   };
 }
 
+function outputModeOutputSchema(): z.ZodRawShape {
+  return resultOutputSchema({
+    mode: outputModeValueSchema,
+    source: z.enum(["configured", "persistent"]),
+    updatedAt: z.string().optional(),
+    inlineOutputCharacters: z.number().int().positive(),
+    hardInlineOutputCharacters: z.number().int().positive(),
+  });
+}
+
 function boundedTextOutputSchema(extra: z.ZodRawShape = {}): z.ZodRawShape {
   return resultOutputSchema({
     outputReceipt: z.string(),
@@ -260,7 +339,7 @@ function boundedTextOutputSchema(extra: z.ZodRawShape = {}): z.ZodRawShape {
     inlineOutputCharacters: z.number().int().nonnegative(),
     inlineOutputTruncated: z.boolean(),
     omittedOutputCharacters: z.number().int().nonnegative(),
-    outputModeRequested: z.enum(["auto", "full", "preview", "metadata"]),
+    outputModeRequested: outputModeValueSchema,
     outputModeApplied: z.enum(["full", "preview", "metadata"]),
     fullInlineRefused: z.boolean(),
     outputId: z.string().optional(),
@@ -269,6 +348,19 @@ function boundedTextOutputSchema(extra: z.ZodRawShape = {}): z.ZodRawShape {
     outputBytes: z.number().int().nonnegative().optional(),
     outputExpiresAt: z.string().optional(),
     ...extra,
+  });
+}
+
+function readToolOutputSchema(): z.ZodRawShape {
+  return boundedTextOutputSchema({
+    mode: outputModeValueSchema.optional(),
+    source: z.enum(["configured", "persistent"]).optional(),
+    updatedAt: z.string().optional(),
+    offset: z.number().int().nonnegative().optional(),
+    returnedCharacters: z.number().int().nonnegative().optional(),
+    nextOffset: z.number().int().positive().optional(),
+    complete: z.boolean().optional(),
+    outputStatus: z.enum(["running", "complete", "aborted"]).optional(),
   });
 }
 
@@ -390,8 +482,7 @@ interface OutputControls {
 }
 
 const outputControlSchema = {
-  outputMode: z
-    .enum(["auto", "full", "preview", "metadata"])
+  outputMode: outputModeValueSchema
     .optional()
     .describe(
       "Inline output behavior. auto returns complete output below the configured threshold and a preview above it; full requests complete inline output up to the hard ceiling; preview always uses a bounded preview; metadata omits inline output and returns an output reference when available.",
@@ -466,8 +557,12 @@ function presentToolContent(
 function widgetPreviewContent(
   content: ToolContent[],
   config: ServerConfig,
+  presentation: OutputPresentation,
   status?: string,
 ): ToolContent[] {
+  if (presentation.appliedMode === "metadata") {
+    return [textBlock(presentation.outputReceipt)];
+  }
   return presentToolContent(
     content,
     config,
@@ -759,6 +854,7 @@ function processToolResponse(
   const cardContent = widgetPreviewContent(
     [textBlock(value)],
     config,
+    presentation,
     processStatus(snapshot),
   );
   return {
@@ -971,13 +1067,14 @@ function createMcpServer(
   reviewCheckpoints: ReturnType<typeof createReviewCheckpointManager>,
   processSessions: ProcessSessionManager,
   outputStore: OutputStore,
+  outputModeStore: OutputModeStore,
   localAgentProviders: LocalAgentProviderAvailability[],
 ): McpServer {
   const server = new McpServer(
     {
       name: "devspace",
       title: "DevSpace",
-      version: "0.1.0",
+      version: "1.1.0-fork.1",
       description:
         "Secure local coding workspace for MCP clients. Provides workspace-scoped file, search, edit, write, and shell tools.",
     },
@@ -1013,6 +1110,104 @@ function createMcpServer(
             },
           },
         ],
+      };
+    },
+  );
+
+  registerAppTool(
+    server,
+    toolNames.getOutputMode,
+    {
+      title: "Get output mode",
+      description:
+        "Report the persistent DevSpace output mode inherited by later read and command tools. Use this when the user asks which output mode is active.",
+      inputSchema: {},
+      outputSchema: outputModeOutputSchema(),
+      ...toolWidgetDescriptorMeta(config, "settings", true),
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+    },
+    async () => {
+      const snapshot = outputModeStore.get();
+      config.outputMode = snapshot.mode;
+      const result = [
+        `DevSpace output mode: ${snapshot.mode}`,
+        `Persistence: ${snapshot.source}`,
+        `Inline preview threshold: ${config.inlineOutputCharacters} characters`,
+        `Hard full-output ceiling: ${config.hardInlineOutputCharacters} characters`,
+      ].join("\n");
+      return {
+        content: [textBlock(result)],
+        _meta: toolResultMeta(config, "settings", toolNames.getOutputMode, {
+          summary: {
+            mode: snapshot.mode,
+            source: snapshot.source,
+          },
+          payload: { content: [textBlock(result)] },
+        }),
+        structuredContent: {
+          result,
+          mode: snapshot.mode,
+          source: snapshot.source,
+          updatedAt: snapshot.updatedAt,
+          inlineOutputCharacters: config.inlineOutputCharacters,
+          hardInlineOutputCharacters: config.hardInlineOutputCharacters,
+        },
+      };
+    },
+  );
+
+  registerAppTool(
+    server,
+    toolNames.setOutputMode,
+    {
+      title: "Set output mode",
+      description:
+        "Set DevSpace's persistent default output mode for later read and command tools. Use auto for normal adaptive behavior, full for complete inline output up to the hard ceiling, preview for bounded head/tail output with full preservation, or metadata for status and output references without command text.",
+      inputSchema: {
+        mode: z
+          .enum(["auto", "full", "preview", "metadata"])
+          .describe("Persistent output mode to use for later DevSpace tool calls."),
+      },
+      outputSchema: outputModeOutputSchema(),
+      ...toolWidgetDescriptorMeta(config, "settings", true),
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+    },
+    async ({ mode }) => {
+      const previousMode = config.outputMode;
+      const snapshot = outputModeStore.set(mode);
+      config.outputMode = snapshot.mode;
+      const result =
+        previousMode === snapshot.mode
+          ? `DevSpace output mode remains ${snapshot.mode}. Later read and command tools inherit this setting.`
+          : `DevSpace output mode changed from ${previousMode} to ${snapshot.mode}. Later read and command tools inherit this setting.`;
+      return {
+        content: [textBlock(result)],
+        _meta: toolResultMeta(config, "settings", toolNames.setOutputMode, {
+          summary: {
+            mode: snapshot.mode,
+            previousMode,
+            source: snapshot.source,
+          },
+          payload: { content: [textBlock(result)] },
+        }),
+        structuredContent: {
+          result,
+          mode: snapshot.mode,
+          source: snapshot.source,
+          updatedAt: snapshot.updatedAt,
+          inlineOutputCharacters: config.inlineOutputCharacters,
+          hardInlineOutputCharacters: config.hardInlineOutputCharacters,
+        },
       };
     },
   );
@@ -1063,6 +1258,7 @@ function createMcpServer(
         agents: z.array(workspaceLocalAgentOutputSchema),
         skillDiagnostics: z.array(z.unknown()),
         instruction: z.string(),
+        outputMode: z.enum(["auto", "full", "preview", "metadata"]),
       },
       ...toolWidgetDescriptorMeta(config, "workspace"),
       annotations: { readOnlyHint: true },
@@ -1100,9 +1296,11 @@ function createMcpServer(
       const availableAgentsFileOutputs = availableAgentsFiles.map((file) => ({
         path: formatAgentsPath(file.path, workspace.root),
       }));
+      const fiveToolOutputCompatibility =
+        `For hosts that expose only open_workspace, read, write, edit, and bash: set the persistent output mode by calling write with this workspaceId, path ${OUTPUT_MODE_CONTROL_PATH}, and content auto, full, preview, or metadata. Read the current mode by calling read with the same virtual path. For one command only, prefix bash.command with DEVSPACE_OUTPUT_MODE=<mode> and optionally DEVSPACE_MAX_INLINE_CHARACTERS=<positive integer>; DevSpace removes those assignments before execution. Continue saved command output by calling read with path ${STORED_OUTPUT_PATH_PREFIX}<outputId>; offset is a 1-based character offset and limit is a character count.`;
       const instruction = config.skillsEnabled
-        ? "Use this workspaceId in all subsequent tool calls for this project. Do not call open_workspace again for this same folder unless this workspaceId stops working, the user asks to reopen, or you switch to a different folder/worktree. Follow loaded agentsFiles instructions. Before working under a path listed in availableAgentsFiles, read that instruction file. When a task matches an available skill in skills, read its path before proceeding."
-        : "Use this workspaceId in all subsequent tool calls for this project. Do not call open_workspace again for this same folder unless this workspaceId stops working, the user asks to reopen, or you switch to a different folder/worktree. Follow loaded agentsFiles instructions. Before working under a path listed in availableAgentsFiles, read that instruction file.";
+        ? `Use this workspaceId in all subsequent tool calls for this project. Do not call open_workspace again for this same folder unless this workspaceId stops working, the user asks to reopen, or you switch to a different folder/worktree. Follow loaded agentsFiles instructions. Before working under a path listed in availableAgentsFiles, read that instruction file. When a task matches an available skill in skills, read its path before proceeding. ${fiveToolOutputCompatibility}`
+        : `Use this workspaceId in all subsequent tool calls for this project. Do not call open_workspace again for this same folder unless this workspaceId stops working, the user asks to reopen, or you switch to a different folder/worktree. Follow loaded agentsFiles instructions. Before working under a path listed in availableAgentsFiles, read that instruction file. ${fiveToolOutputCompatibility}`;
       const resultContent: ToolContent[] = [
         {
           type: "text" as const,
@@ -1110,6 +1308,8 @@ function createMcpServer(
             `Opened workspace ${workspace.id}`,
             `Root: ${workspace.root}`,
             `Mode: ${workspace.mode}`,
+            `Current output mode: ${config.outputMode}`,
+            "Output controls: say 'set DevSpace to full', 'set DevSpace to auto', 'use preview mode', or 'run quietly in metadata mode'. This host can execute those requests through the existing read/write tools using DevSpace virtual control paths. Say 'continue the saved output' to retrieve more preserved output.",
             loadedAgentsFiles.length > 0
               ? `Loaded project instructions: ${loadedAgentsFiles.map((file) => file.path).join(", ")}`
               : undefined,
@@ -1150,6 +1350,7 @@ function createMcpServer(
             path: workspace.root,
             summary: {
               mode: workspace.mode,
+              outputMode: config.outputMode,
               agentsFiles: loadedAgentsFiles.length,
               availableAgentsFiles: availableAgentsFileOutputs.length,
               skills: visibleSkills.length,
@@ -1172,6 +1373,7 @@ function createMcpServer(
           agents: visibleAgents,
           skillDiagnostics: workspace.skillDiagnostics,
           instruction,
+          outputMode: config.outputMode,
         },
       };
     },
@@ -1219,8 +1421,13 @@ function createMcpServer(
         outputSha256: z.string().optional(),
         outputExpiresAt: z.string(),
       }),
-      _meta: {},
-      annotations: { readOnlyHint: true },
+      ...toolWidgetDescriptorMeta(config, "output", true),
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
     },
     async ({ workspaceId, outputId, offset = 0, limit }) => {
       workspaces.getWorkspace(workspaceId);
@@ -1233,6 +1440,17 @@ function createMcpServer(
       const result = chunk.text || "(no output in requested range)";
       return {
         content: [textBlock(result)],
+        _meta: toolResultMeta(config, "output", toolNames.readOutput, {
+          workspaceId,
+          summary: {
+            outputId,
+            offset: chunk.offset,
+            returnedCharacters: chunk.returnedCharacters,
+            nextOffset: chunk.nextOffset,
+            complete: chunk.complete,
+          },
+          payload: { content: [textBlock(result)] },
+        }),
         structuredContent: {
           result,
           outputId,
@@ -1292,13 +1510,105 @@ function createMcpServer(
           .describe("Maximum number of lines to read."),
         ...outputControlSchema,
       },
-      outputSchema: boundedTextOutputSchema(),
+      outputSchema: readToolOutputSchema(),
       ...toolWidgetDescriptorMeta(config, "read"),
       annotations: { readOnlyHint: true },
     },
     async ({ workspaceId, outputMode, maxInlineCharacters, ...input }) => {
       const startedAt = performance.now();
       const workspace = workspaces.getWorkspace(workspaceId);
+
+      if (isOutputModeControlPath(input.path)) {
+        const snapshot = outputModeStore.get();
+        config.outputMode = snapshot.mode;
+        const result = [
+          `Current DevSpace output mode: ${snapshot.mode}`,
+          `Source: ${snapshot.source}`,
+          `Inline output characters: ${config.inlineOutputCharacters}`,
+          `Hard inline output characters: ${config.hardInlineOutputCharacters}`,
+        ].join("\n");
+        const presentation = presentToolText(result, config, { outputMode: "full" });
+        logToolCall(config, {
+          tool: toolNames.read,
+          workspaceId,
+          path: input.path,
+          success: true,
+          durationMs: Math.round(performance.now() - startedAt),
+        });
+        return {
+          content: [textBlock(presentation.text)],
+          _meta: toolResultMeta(config, "settings", toolNames.getOutputMode, {
+            workspaceId,
+            path: input.path,
+            summary: {
+              mode: snapshot.mode,
+              source: snapshot.source,
+              updatedAt: snapshot.updatedAt,
+            },
+            payload: { content: [textBlock(result)] },
+          }),
+          structuredContent: {
+            ...structuredOutput(presentation),
+            mode: snapshot.mode,
+            source: snapshot.source,
+            updatedAt: snapshot.updatedAt,
+          },
+        };
+      }
+
+      const virtualOutputId = storedOutputIdFromVirtualPath(input.path);
+      if (virtualOutputId) {
+        const characterOffset = (input.offset ?? 1) - 1;
+        const characterLimit = input.limit ?? config.inlineOutputCharacters;
+        if (characterLimit > config.hardInlineOutputCharacters) {
+          throw new Error(
+            `Virtual output read limit ${characterLimit} exceeds the hard ceiling ${config.hardInlineOutputCharacters}.`,
+          );
+        }
+        const chunk = outputStore.readChunk(
+          virtualOutputId,
+          workspaceId,
+          characterOffset,
+          characterLimit,
+        );
+        const result = chunk.text || "(no output in requested range)";
+        const presentation = presentToolText(result, config, {
+          outputMode: "full",
+          maxInlineCharacters: Math.max(1, characterLimit),
+        });
+        logToolCall(config, {
+          tool: toolNames.read,
+          workspaceId,
+          path: input.path,
+          success: true,
+          durationMs: Math.round(performance.now() - startedAt),
+        });
+        return {
+          content: [textBlock(presentation.text)],
+          _meta: toolResultMeta(config, "output", toolNames.readOutput, {
+            workspaceId,
+            path: input.path,
+            summary: {
+              outputId: virtualOutputId,
+              offset: chunk.offset + 1,
+              nextOffset: chunk.nextOffset + 1,
+              complete: chunk.complete,
+              returnedCharacters: chunk.returnedCharacters,
+            },
+            payload: { content: [textBlock(result)] },
+          }),
+          structuredContent: {
+            ...structuredOutput(presentation, chunk.record),
+            outputId: virtualOutputId,
+            offset: chunk.offset + 1,
+            returnedCharacters: chunk.returnedCharacters,
+            nextOffset: chunk.nextOffset + 1,
+            complete: chunk.complete,
+            outputStatus: chunk.record.status,
+          },
+        };
+      }
+
       const readPath = workspaces.resolveReadPath(workspace, input.path);
       const response = await readFileTool(
         { ...input, path: readPath.absolutePath },
@@ -1353,7 +1663,13 @@ function createMcpServer(
           workspaceId,
           path: input.path,
           summary,
-          payload: { content: widgetPreviewContent(response.content, config) },
+          payload: {
+            content: widgetPreviewContent(
+              response.content,
+              config,
+              presented.presentation,
+            ),
+          },
         }),
         structuredContent: structuredOutput(presented.presentation),
       };
@@ -1384,6 +1700,58 @@ function createMcpServer(
     async ({ workspaceId, ...input }) => {
       const startedAt = performance.now();
       const workspace = workspaces.getWorkspace(workspaceId);
+
+      if (isOutputModeControlPath(input.path)) {
+        const parsedMode = outputModeValueSchema.safeParse(
+          input.content.trim().toLowerCase(),
+        );
+        if (!parsedMode.success) {
+          const message =
+            "Output mode must be exactly one of: auto, full, preview, metadata.";
+          logToolCall(config, {
+            tool: toolNames.write,
+            workspaceId,
+            path: input.path,
+            success: false,
+            durationMs: Math.round(performance.now() - startedAt),
+            error: message,
+          });
+          return {
+            isError: true,
+            content: [textBlock(message)],
+          };
+        }
+        const previousMode = config.outputMode;
+        const snapshot = outputModeStore.set(parsedMode.data);
+        config.outputMode = snapshot.mode;
+        const result =
+          previousMode === snapshot.mode
+            ? `DevSpace output mode remains ${snapshot.mode}.`
+            : `DevSpace output mode changed from ${previousMode} to ${snapshot.mode}.`;
+        logToolCall(config, {
+          tool: toolNames.write,
+          workspaceId,
+          path: input.path,
+          success: true,
+          durationMs: Math.round(performance.now() - startedAt),
+        });
+        return {
+          content: [textBlock(result)],
+          _meta: toolResultMeta(config, "settings", toolNames.setOutputMode, {
+            workspaceId,
+            path: input.path,
+            summary: {
+              mode: snapshot.mode,
+              previousMode,
+              source: snapshot.source,
+              updatedAt: snapshot.updatedAt,
+            },
+            payload: { content: [textBlock(result)] },
+          }),
+          structuredContent: { result },
+        };
+      }
+
       workspaces.resolvePath(workspace, input.path);
       const response = await writeFileTool(input, {
         cwd: workspace.root,
@@ -1735,7 +2103,13 @@ function createMcpServer(
             workspaceId,
             path: input.path,
             summary,
-            payload: { content: widgetPreviewContent(response.content, config) },
+            payload: {
+              content: widgetPreviewContent(
+                response.content,
+                config,
+                presented.presentation,
+              ),
+            },
           }),
           structuredContent: structuredOutput(presented.presentation),
         };
@@ -1816,7 +2190,13 @@ function createMcpServer(
             workspaceId,
             path: input.path,
             summary,
-            payload: { content: widgetPreviewContent(response.content, config) },
+            payload: {
+              content: widgetPreviewContent(
+                response.content,
+                config,
+                presented.presentation,
+              ),
+            },
           }),
           structuredContent: structuredOutput(presented.presentation),
         };
@@ -1893,7 +2273,13 @@ function createMcpServer(
             workspaceId,
             path: input.path,
             summary,
-            payload: { content: widgetPreviewContent(response.content, config) },
+            payload: {
+              content: widgetPreviewContent(
+                response.content,
+                config,
+                presented.presentation,
+              ),
+            },
           }),
           structuredContent: structuredOutput(presented.presentation),
         };
@@ -1951,11 +2337,16 @@ function createMcpServer(
     }) => {
       const startedAt = performance.now();
       const workspace = workspaces.getWorkspace(workspaceId);
+      const compatibility = extractShellCommandCompatibilityControls(input.command);
+      if (compatibility.command.trim().length === 0) {
+        throw new Error("A shell command is required after DevSpace output controls.");
+      }
       const cwd = workspaces.resolveWorkingDirectory(
         workspace,
         workingDirectory,
       );
-      const response = await runShellTool(input, {
+      const shellInput = { ...input, command: compatibility.command };
+      const response = await runShellTool(shellInput, {
         cwd,
         root: workspace.root,
       });
@@ -1965,12 +2356,16 @@ function createMcpServer(
           tool: toolNames.shell,
           workspaceId,
           workingDirectory: workingDirectory ?? ".",
-          command: input.command,
-          commandLength: input.command.length,
+          command: shellInput.command,
+          commandLength: shellInput.command.length,
         }, response.content, startedAt);
       }
 
-      const controls = { outputMode, maxInlineCharacters };
+      const controls = {
+        outputMode: outputMode ?? compatibility.outputMode,
+        maxInlineCharacters:
+          maxInlineCharacters ?? compatibility.maxInlineCharacters,
+      };
       const captured = await captureShellOutput(
         outputStore,
         workspaceId,
@@ -1985,8 +2380,11 @@ function createMcpServer(
       });
       const content = [textBlock(presentation.text)];
       const summary = {
-        command: input.command,
+        command: shellInput.command,
         workingDirectory: workingDirectory ?? ".",
+        compatibilityOverride:
+          compatibility.outputMode !== undefined ||
+          compatibility.maxInlineCharacters !== undefined,
         ...outputSummary(presentation),
       };
       if (!response.isError) {
@@ -1994,8 +2392,8 @@ function createMcpServer(
           tool: toolNames.shell,
           workspaceId,
           workingDirectory: workingDirectory ?? ".",
-          command: input.command,
-          commandLength: input.command.length,
+          command: shellInput.command,
+          commandLength: shellInput.command.length,
           success: true,
           durationMs: Math.round(performance.now() - startedAt),
         });
@@ -2012,6 +2410,7 @@ function createMcpServer(
             content: widgetPreviewContent(
               [textBlock(captured.value)],
               config,
+              presentation,
               response.isError ? shellStatus(response) : undefined,
             ),
           },
@@ -2045,6 +2444,8 @@ export function createMcpServerForTesting(config: ServerConfig): {
   server: McpServer;
   close(): void;
 } {
+  const outputModeStore = new OutputModeStore(config.stateDir, config.outputMode);
+  config.outputMode = outputModeStore.get().mode;
   const workspaceStore = createWorkspaceStore(config.stateDir);
   const workspaces = new WorkspaceRegistry(config, workspaceStore);
   const reviewCheckpoints = createReviewCheckpointManager();
@@ -2060,6 +2461,7 @@ export function createMcpServerForTesting(config: ServerConfig): {
     reviewCheckpoints,
     processSessions,
     outputStore,
+    outputModeStore,
     [],
   );
   return {
@@ -2072,6 +2474,8 @@ export function createMcpServerForTesting(config: ServerConfig): {
 }
 
 export function createServer(config = loadConfig()): RunningServer {
+  const outputModeStore = new OutputModeStore(config.stateDir, config.outputMode);
+  config.outputMode = outputModeStore.get().mode;
   const allowedHosts = config.allowedHosts.includes("*")
     ? undefined
     : Array.from(new Set([config.host, ...config.allowedHosts]));
@@ -2260,6 +2664,7 @@ export function createServer(config = loadConfig()): RunningServer {
           reviewCheckpoints,
           processSessions,
           outputStore,
+          outputModeStore,
           localAgentProviders,
         );
         await server.connect(transport);

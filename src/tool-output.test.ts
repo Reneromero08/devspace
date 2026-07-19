@@ -51,6 +51,7 @@ const auto = presentOutput(large, {
 assert.equal(auto.appliedMode, "preview");
 assert.equal(auto.fullInlineRefused, false);
 assert.match(auto.outputReceipt, /Full output reference/);
+assert.match(auto.outputReceipt, /continue the saved output/);
 
 const full = presentOutput("complete", {
   mode: "full",

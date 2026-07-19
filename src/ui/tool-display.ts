@@ -1,8 +1,10 @@
 import {
   isEditTool,
+  isOutputModeTool,
   isPatchTool,
   isReviewTool,
   isShellTool,
+  isStoredOutputTool,
   isWriteTool,
   summaryNumber,
   type ToolResultCard,
@@ -30,6 +32,27 @@ export function getToolDisplay(card: ToolResultCard): ToolDisplay {
         title: "Opened workspace",
         label: card.root ?? card.path,
         tone: "workspace",
+      };
+    case "get_output_mode":
+      return {
+        icon: toolIcons.settings,
+        title: "Output mode",
+        label: typeof card.summary?.mode === "string" ? card.summary.mode : undefined,
+        tone: "settings",
+      };
+    case "set_output_mode":
+      return {
+        icon: toolIcons.settings,
+        title: "Changed output mode",
+        label: typeof card.summary?.mode === "string" ? card.summary.mode : undefined,
+        tone: "settings",
+      };
+    case "read_output":
+      return {
+        icon: toolIcons.readFile,
+        title: "Read saved output",
+        label: typeof card.summary?.outputId === "string" ? card.summary.outputId : undefined,
+        tone: "read",
       };
     case "read":
       return {
@@ -123,10 +146,27 @@ export function getToolHeaderSummary(card: ToolResultCard): ToolHeaderSummary {
   if (card.tool === "open_workspace") {
     const parts = [
       typeof summary.mode === "string" ? summary.mode : undefined,
+      typeof summary.outputMode === "string"
+        ? `${summary.outputMode} output`
+        : undefined,
       countLabel(summaryNumber(summary, "agentsFiles"), "instruction"),
       countLabel(summaryNumber(summary, "skills"), "skill"),
     ].filter((part): part is string => Boolean(part));
     return parts.length > 0 ? { kind: "text", text: parts.join(" · ") } : { kind: "empty" };
+  }
+
+  if (isOutputModeTool(card.tool)) {
+    const mode = typeof summary.mode === "string" ? summary.mode : undefined;
+    const source = typeof summary.source === "string" ? summary.source : undefined;
+    const text = [mode, source].filter((part): part is string => Boolean(part)).join(" · ");
+    return text ? { kind: "text", text } : { kind: "empty" };
+  }
+
+  if (isStoredOutputTool(card.tool)) {
+    const returned = countLabel(summaryNumber(summary, "returnedCharacters"), "character");
+    const complete = summary.complete === true ? "complete" : "more available";
+    const text = [returned, complete].filter(Boolean).join(" · ");
+    return text ? { kind: "text", text } : { kind: "empty" };
   }
 
   if (isShellTool(card.tool)) {
