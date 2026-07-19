@@ -2,6 +2,8 @@ import {
   existsSync,
   mkdirSync,
   readFileSync,
+  renameSync,
+  rmSync,
   writeFileSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
@@ -56,10 +58,17 @@ export class OutputModeStore {
     const updatedAt = new Date().toISOString();
     const record: StoredOutputMode = { mode, updatedAt };
     mkdirSync(dirname(this.filePath), { recursive: true });
-    writeFileSync(this.filePath, JSON.stringify(record, null, 2) + "\n", {
-      encoding: "utf8",
-      mode: 0o600,
-    });
+    const temporary = `${this.filePath}.${process.pid}.tmp`;
+    try {
+      writeFileSync(temporary, JSON.stringify(record, null, 2) + "\n", {
+        encoding: "utf8",
+        mode: 0o600,
+      });
+      renameSync(temporary, this.filePath);
+    } catch (error) {
+      rmSync(temporary, { force: true });
+      throw error;
+    }
     this.snapshotValue = {
       mode,
       source: "persistent",

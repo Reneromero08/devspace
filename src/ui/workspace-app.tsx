@@ -15,7 +15,9 @@ import {
   isToolName,
   isToolResultCard,
   isWriteTool,
+  outputModeAppToolRequest,
   payloadText,
+  summaryOutputMode,
   type HostContext,
   type ToolName,
   type ToolResultCard,
@@ -63,7 +65,7 @@ async function boot(): Promise<void> {
   render();
 
   app = new App(
-    { name: "devspace-tool-cards", version: "1.1.0-fork.1" },
+    { name: "devspace-tool-cards", version: "1.1.0-fork.2" },
     {},
   );
 
@@ -319,10 +321,7 @@ function renderWorkspacePayload(
     }),
   );
   wrapper.append(
-    createOutputModeControls(
-      currentOutputMode(workspaceCard),
-      workspaceCard.workspaceId,
-    ),
+    createOutputModeControls(summaryOutputMode(workspaceCard.summary)),
   );
   container.replaceChildren(wrapper);
 }
@@ -338,29 +337,13 @@ function renderOutputModePayload(
     wrapper.append(element("p", { className: "output-mode-status", text: explanation }));
   }
   wrapper.append(
-    createOutputModeControls(
-      currentOutputMode(modeCard),
-      modeCard.workspaceId,
-    ),
+    createOutputModeControls(summaryOutputMode(modeCard.summary)),
   );
   container.replaceChildren(wrapper);
 }
 
-function currentOutputMode(
-  modeCard: ToolResultCard,
-): "auto" | "full" | "preview" | "metadata" | undefined {
-  const candidate = modeCard.summary?.mode ?? modeCard.summary?.outputMode;
-  return candidate === "auto" ||
-    candidate === "full" ||
-    candidate === "preview" ||
-    candidate === "metadata"
-    ? candidate
-    : undefined;
-}
-
 function createOutputModeControls(
   currentMode: "auto" | "full" | "preview" | "metadata" | undefined,
-  workspaceId?: string,
 ): HTMLElement {
   const controls = element("div", {
     className: "output-mode-controls",
@@ -382,7 +365,7 @@ function createOutputModeControls(
     });
     modeButton.setAttribute("aria-pressed", String(currentMode === mode));
     modeButton.addEventListener("click", () => {
-      void setOutputModeFromCard(mode, controls, workspaceId);
+      void setOutputModeFromCard(mode, controls);
     });
     controls.append(modeButton);
   }
@@ -393,7 +376,6 @@ function createOutputModeControls(
 async function setOutputModeFromCard(
   mode: "auto" | "full" | "preview" | "metadata",
   controls: HTMLElement,
-  workspaceId?: string,
 ): Promise<void> {
   if (!app) return;
   const buttons = Array.from(
@@ -403,19 +385,9 @@ async function setOutputModeFromCard(
   controls.setAttribute("aria-busy", "true");
 
   try {
-    const result = workspaceId
-      ? await app.callServerTool({
-          name: "write",
-          arguments: {
-            workspaceId,
-            path: "devspace://settings/output-mode",
-            content: mode,
-          },
-        })
-      : await app.callServerTool({
-          name: "set_output_mode",
-          arguments: { mode },
-        });
+    const result = await app.callServerTool(
+      outputModeAppToolRequest(mode),
+    );
     handleToolResult(result);
   } catch (toolError) {
     errorMessage = toolError instanceof Error

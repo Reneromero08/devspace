@@ -20,6 +20,7 @@ export type ToolName =
 export type HostContext = NonNullable<ReturnType<App["getHostContext"]>>;
 
 export type PatchOperation = "add" | "update" | "delete" | "move";
+export type OutputModeName = "auto" | "full" | "preview" | "metadata";
 
 export interface ToolResultCard {
   tool: ToolName;
@@ -136,6 +137,32 @@ export function payloadText(payload: ToolPayload | undefined): string {
       .filter(Boolean)
       .join("\n\n") ?? ""
   );
+}
+
+export function outputModeAppToolRequest(mode: OutputModeName): {
+  name: "set_output_mode";
+  arguments: { mode: OutputModeName };
+} {
+  return {
+    name: "set_output_mode",
+    arguments: { mode },
+  };
+}
+
+export function summaryOutputMode(
+  summary: Record<string, unknown> | undefined,
+): OutputModeName | undefined {
+  for (const candidate of [summary?.outputMode, summary?.mode]) {
+    if (
+      candidate === "auto" ||
+      candidate === "full" ||
+      candidate === "preview" ||
+      candidate === "metadata"
+    ) {
+      return candidate;
+    }
+  }
+  return undefined;
 }
 
 export function summaryNumber(

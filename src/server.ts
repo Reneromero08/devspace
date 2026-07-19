@@ -140,7 +140,11 @@ function shouldAttachWidget(mode: WidgetMode, kind: ToolWidgetKind): boolean {
     case "off":
       return false;
     case "changes":
-      return kind === "workspace" || kind === "show_changes";
+      return (
+        kind === "workspace" ||
+        kind === "settings" ||
+        kind === "show_changes"
+      );
     case "full":
       return true;
   }
@@ -202,9 +206,22 @@ function isOutputModeControlPath(path: string): boolean {
 }
 
 function storedOutputIdFromVirtualPath(path: string): string | undefined {
-  if (!path.startsWith(STORED_OUTPUT_PATH_PREFIX)) return undefined;
-  const outputId = decodeURIComponent(path.slice(STORED_OUTPUT_PATH_PREFIX.length));
-  return outputId.length > 0 && !outputId.includes("/") ? outputId : undefined;
+  const normalized = path.trim();
+  if (!normalized.toLowerCase().startsWith(STORED_OUTPUT_PATH_PREFIX)) {
+    return undefined;
+  }
+  let outputId: string;
+  try {
+    outputId = decodeURIComponent(
+      normalized.slice(STORED_OUTPUT_PATH_PREFIX.length),
+    );
+  } catch {
+    throw new Error("Invalid encoded DevSpace output path.");
+  }
+  if (!/^out_[0-9a-f-]{36}$/.test(outputId)) {
+    throw new Error("Invalid DevSpace output path.");
+  }
+  return outputId;
 }
 
 interface ShellCommandCompatibilityControls {
@@ -216,13 +233,13 @@ interface ShellCommandCompatibilityControls {
 function extractShellCommandCompatibilityControls(
   command: string,
 ): ShellCommandCompatibilityControls {
-  let remaining = command;
+  let remaining = command.trimStart();
   let outputMode: OutputMode | undefined;
   let maxInlineCharacters: number | undefined;
 
   while (true) {
     const assignment = remaining.match(
-      /^(DEVSPACE_OUTPUT_MODE|DEVSPACE_MAX_INLINE_CHARACTERS)=([^\s]+)\s+/,
+      /^(DEVSPACE_OUTPUT_MODE|DEVSPACE_MAX_INLINE_CHARACTERS)=([^\s]+)(?:\s+|$)/,
     );
     if (!assignment) break;
     const [, key, rawValue] = assignment;
@@ -510,6 +527,13 @@ function effectiveInlineLimit(
   return limit;
 }
 
+function validateOutputControls(
+  config: ServerConfig,
+  controls: OutputControls,
+): void {
+  effectiveInlineLimit(config, controls.maxInlineCharacters);
+}
+
 function presentToolText(
   value: string,
   config: ServerConfig,
@@ -520,10 +544,19 @@ function presentToolText(
     fullAvailable?: boolean;
   } = {},
 ): OutputPresentation {
+  const mode = controls.outputMode ?? config.outputMode;
+  const inlineLimit = effectiveInlineLimit(
+    config,
+    controls.maxInlineCharacters,
+  );
+  const fullInlineLimit =
+    mode === "full" && controls.maxInlineCharacters !== undefined
+      ? inlineLimit
+      : config.hardInlineOutputCharacters;
   return presentOutput(value, {
-    mode: controls.outputMode ?? config.outputMode,
-    inlineLimit: effectiveInlineLimit(config, controls.maxInlineCharacters),
-    hardInlineLimit: config.hardInlineOutputCharacters,
+    mode,
+    inlineLimit,
+    hardInlineLimit: fullInlineLimit,
     status: options.status,
     outputId: options.outputRecord?.outputId,
     storedComplete: options.outputRecord?.storedComplete,
@@ -937,6 +970,8 @@ function registerCodexProcessTools(
       maxInlineCharacters,
     }) => {
       const startedAt = performance.now();
+      const controls = { outputMode, maxInlineCharacters };
+      validateOutputControls(config, controls);
       const workspace = workspaces.getWorkspace(workspaceId);
       const cwd = workspaces.resolveWorkingDirectory(workspace, workingDirectory);
       const snapshot = await processSessions.start({
@@ -974,7 +1009,7 @@ function registerCodexProcessTools(
           exitCode: snapshot.exitCode,
           wallTimeMs: snapshot.wallTimeMs,
         },
-        { outputMode, maxInlineCharacters },
+        controls,
       );
     },
   );
@@ -1024,6 +1059,8 @@ function registerCodexProcessTools(
       maxInlineCharacters,
     }) => {
       const startedAt = performance.now();
+      const controls = { outputMode, maxInlineCharacters };
+      validateOutputControls(config, controls);
       workspaces.getWorkspace(workspaceId);
       const snapshot = await processSessions.write({
         workspaceId,
@@ -1055,7 +1092,7 @@ function registerCodexProcessTools(
           exitCode: snapshot.exitCode,
           wallTimeMs: snapshot.wallTimeMs,
         },
-        { outputMode, maxInlineCharacters },
+        controls,
       );
     },
   );
@@ -1074,7 +1111,7 @@ function createMcpServer(
     {
       name: "devspace",
       title: "DevSpace",
-      version: "1.1.0-fork.1",
+      version: "1.1.0-fork.2",
       description:
         "Secure local coding workspace for MCP clients. Provides workspace-scoped file, search, edit, write, and shell tools.",
     },
@@ -1385,7 +1422,7 @@ function createMcpServer(
     {
       title: "Read stored output",
       description:
-        "Read a bounded character range from complete command output previously preserved by bash, exec_command, or write_stdin. The outputId is workspace-bound and expires according to server retention settings.",
+        "Read a bounded character range from command output locally preserved by bash, exec_command, or write_stdin. complete means the finalized locally available stream has been exhausted; outputStoredCompletely reports whether that stream contains the entire original output. The outputId is workspace-bound and expires according to server retention settings.",
       inputSchema: {
         workspaceId: z
           .string()
@@ -1516,6 +1553,8 @@ function createMcpServer(
     },
     async ({ workspaceId, outputMode, maxInlineCharacters, ...input }) => {
       const startedAt = performance.now();
+      const controls = { outputMode, maxInlineCharacters };
+      validateOutputControls(config, controls);
       const workspace = workspaces.getWorkspace(workspaceId);
 
       if (isOutputModeControlPath(input.path)) {
@@ -1628,7 +1667,7 @@ function createMcpServer(
         const presented = presentToolContent(
           response.content,
           config,
-          { outputMode, maxInlineCharacters },
+          controls,
         );
         return {
           ...response,
@@ -1641,7 +1680,7 @@ function createMcpServer(
       const presented = presentToolContent(
         response.content,
         config,
-        { outputMode, maxInlineCharacters },
+        controls,
       );
       const summary = {
         ...outputSummary(presented.presentation),
@@ -2053,6 +2092,7 @@ function createMcpServer(
       },
       async ({ workspaceId, outputMode, maxInlineCharacters, ...input }) => {
         const startedAt = performance.now();
+        validateOutputControls(config, { outputMode, maxInlineCharacters });
         const workspace = workspaces.getWorkspace(workspaceId);
         if (input.path) workspaces.resolvePath(workspace, input.path);
         const response = await grepFilesTool(input, {
@@ -2140,6 +2180,7 @@ function createMcpServer(
       },
       async ({ workspaceId, outputMode, maxInlineCharacters, ...input }) => {
         const startedAt = performance.now();
+        validateOutputControls(config, { outputMode, maxInlineCharacters });
         const workspace = workspaces.getWorkspace(workspaceId);
         if (input.path) workspaces.resolvePath(workspace, input.path);
         const response = await findFilesTool(input, {
@@ -2227,6 +2268,7 @@ function createMcpServer(
       },
       async ({ workspaceId, outputMode, maxInlineCharacters, ...input }) => {
         const startedAt = performance.now();
+        validateOutputControls(config, { outputMode, maxInlineCharacters });
         const workspace = workspaces.getWorkspace(workspaceId);
         workspaces.resolvePath(workspace, input.path);
         const response = await listDirectoryTool(input, {
@@ -2341,6 +2383,12 @@ function createMcpServer(
       if (compatibility.command.trim().length === 0) {
         throw new Error("A shell command is required after DevSpace output controls.");
       }
+      const controls = {
+        outputMode: outputMode ?? compatibility.outputMode,
+        maxInlineCharacters:
+          maxInlineCharacters ?? compatibility.maxInlineCharacters,
+      };
+      validateOutputControls(config, controls);
       const cwd = workspaces.resolveWorkingDirectory(
         workspace,
         workingDirectory,
@@ -2361,11 +2409,6 @@ function createMcpServer(
         }, response.content, startedAt);
       }
 
-      const controls = {
-        outputMode: outputMode ?? compatibility.outputMode,
-        maxInlineCharacters:
-          maxInlineCharacters ?? compatibility.maxInlineCharacters,
-      };
       const captured = await captureShellOutput(
         outputStore,
         workspaceId,

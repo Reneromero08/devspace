@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -25,7 +25,7 @@ function testConfig(
   root: string,
   stateDir: string,
   toolMode: "minimal" | "codex",
-  widgets: "off" | "full" = "off",
+  widgets: "off" | "changes" | "full" = "off",
 ) {
   return loadConfig({
     DEVSPACE_CONFIG_DIR: mkdtempSync(join(tmpdir(), "devspace-mcp-config-test-")),
@@ -46,7 +46,7 @@ async function connectedClient(
   root: string,
   stateDir: string,
   toolMode: "minimal" | "codex",
-  widgets: "off" | "full" = "off",
+  widgets: "off" | "changes" | "full" = "off",
 ) {
   const runtime = createMcpServerForTesting(
     testConfig(root, stateDir, toolMode, widgets),
@@ -152,6 +152,10 @@ const command = `${node} -e "process.stdout.write('MCP_BEGIN\\n' + 'x'.repeat(50
       } | undefined;
       assert.deepEqual(tool?._meta?.ui?.visibility, ["model", "app"]);
     }
+    const writeTool = tools.tools.find((entry) => entry.name === "write") as {
+      _meta?: { ui?: { visibility?: string[] } };
+    } | undefined;
+    assert.deepEqual(writeTool?._meta?.ui?.visibility, ["model"]);
 
     const currentMode = (await client.callTool({
       name: "get_output_mode",
@@ -203,13 +207,31 @@ const command = `${node} -e "process.stdout.write('MCP_BEGIN\\n' + 'x'.repeat(50
       name: "bash",
       arguments: {
         workspaceId,
-        command:
-          `DEVSPACE_OUTPUT_MODE=full DEVSPACE_MAX_INLINE_CHARACTERS=1000 ${command}`,
+        command: `   DEVSPACE_OUTPUT_MODE=full ${command}`,
       },
     })) as ToolResult;
     assert.equal(oneCommandFull.structuredContent?.outputModeRequested, "full");
     assert.equal(oneCommandFull.structuredContent?.outputModeApplied, "full");
     assert.equal(resultText(oneCommandFull), expected);
+
+    const oneCommandFullCapped = (await client.callTool({
+      name: "bash",
+      arguments: {
+        workspaceId,
+        command:
+          `DEVSPACE_OUTPUT_MODE=full DEVSPACE_MAX_INLINE_CHARACTERS=1000 ${command}`,
+      },
+    })) as ToolResult;
+    assert.equal(
+      oneCommandFullCapped.structuredContent?.outputModeRequested,
+      "full",
+    );
+    assert.equal(
+      oneCommandFullCapped.structuredContent?.outputModeApplied,
+      "preview",
+    );
+    assert.equal(oneCommandFullCapped.structuredContent?.fullInlineRefused, true);
+    assert.equal(oneCommandFullCapped.structuredContent?.inlineOutputCharacters, 1_000);
 
     const modeAfterOverride = (await client.callTool({
       name: "read",
@@ -219,6 +241,46 @@ const command = `${node} -e "process.stdout.write('MCP_BEGIN\\n' + 'x'.repeat(50
       },
     })) as ToolResult;
     assert.match(resultText(modeAfterOverride), /Current DevSpace output mode: auto/);
+
+    const missingCompatibilityCommand = (await client.callTool({
+      name: "bash",
+      arguments: {
+        workspaceId,
+        command: "DEVSPACE_OUTPUT_MODE=full",
+      },
+    })) as ToolResult;
+    assert.equal(missingCompatibilityCommand.isError, true);
+    assert.match(
+      resultText(missingCompatibilityCommand),
+      /shell command is required/i,
+    );
+
+    const invalidControlMarker = join(
+      workspaceRoot,
+      "invalid-output-controls-ran.txt",
+    );
+    const invalidControls = (await client.callTool({
+      name: "bash",
+      arguments: {
+        workspaceId,
+        command:
+          `${node} -e "require('node:fs').writeFileSync('invalid-output-controls-ran.txt','ran')"`,
+        maxInlineCharacters: 100_001,
+      },
+    })) as ToolResult;
+    assert.equal(invalidControls.isError, true);
+    assert.match(resultText(invalidControls), /exceeds the server hard ceiling/);
+    assert.equal(existsSync(invalidControlMarker), false);
+
+    const malformedOutputPath = (await client.callTool({
+      name: "read",
+      arguments: {
+        workspaceId,
+        path: "devspace://outputs/%",
+      },
+    })) as ToolResult;
+    assert.equal(malformedOutputPath.isError, true);
+    assert.match(resultText(malformedOutputPath), /Invalid encoded DevSpace output path/);
 
     const preview = (await client.callTool({
       name: "bash",
@@ -256,6 +318,13 @@ const command = `${node} -e "process.stdout.write('MCP_BEGIN\\n' + 'x'.repeat(50
     })) as ToolResult;
     assert.equal(metadata.structuredContent?.outputModeApplied, "metadata");
     assert.doesNotMatch(resultText(metadata), /MCP_BEGIN/);
+    assert.match(resultText(metadata), /Output body omitted in metadata mode/);
+    assert.equal(metadata.structuredContent?.inlineOutputCharacters, 0);
+    assert.equal(metadata.structuredContent?.inlineOutputTruncated, true);
+    assert.equal(
+      metadata.structuredContent?.omittedOutputCharacters,
+      expected.length,
+    );
     assert.match(String(metadata.structuredContent?.outputId), /^out_/);
 
     const failingExpected =
@@ -336,11 +405,23 @@ const command = `${node} -e "process.stdout.write('MCP_BEGIN\\n' + 'x'.repeat(50
         workspaceId,
         command,
         outputMode: "full",
-        maxInlineCharacters: 1_000,
       },
     })) as ToolResult;
     assert.equal(full.structuredContent?.outputModeApplied, "full");
     assert.equal(resultText(full), expected);
+
+    const cappedFull = (await client.callTool({
+      name: "bash",
+      arguments: {
+        workspaceId,
+        command,
+        outputMode: "full",
+        maxInlineCharacters: 1_000,
+      },
+    })) as ToolResult;
+    assert.equal(cappedFull.structuredContent?.outputModeApplied, "preview");
+    assert.equal(cappedFull.structuredContent?.fullInlineRefused, true);
+    assert.equal(cappedFull.structuredContent?.inlineOutputCharacters, 1_000);
 
     const oversizedCommand = `${node} -e "process.stdout.write('HARD_BEGIN\\n' + 'z'.repeat(120000) + '\\nHARD_END\\n')"`;
     const refused = (await client.callTool({
@@ -377,7 +458,6 @@ const command = `${node} -e "process.stdout.write('MCP_BEGIN\\n' + 'x'.repeat(50
         workspaceId,
         command,
         outputMode: "full",
-        maxInlineCharacters: 1_000,
       },
     })) as ToolResult;
     assert.equal(resultText(full), expected);
@@ -412,6 +492,44 @@ const command = `${node} -e "process.stdout.write('MCP_BEGIN\\n' + 'x'.repeat(50
     assert.doesNotMatch(metadataWidgetText, /MCP_BEGIN/);
     assert.match(metadataWidgetText, /Full output reference: out_/);
     assert.ok(Array.from(metadataWidgetText).length < 1_000);
+  } finally {
+    await close();
+  }
+}
+
+{
+  const stateDir = mkdtempSync(
+    join(tmpdir(), "devspace-mcp-changes-settings-state-"),
+  );
+  const { client, close } = await connectedClient(
+    workspaceRoot,
+    stateDir,
+    "minimal",
+    "changes",
+  );
+  try {
+    const tools = await client.listTools();
+    const setMode = tools.tools.find(
+      (tool) => tool.name === "set_output_mode",
+    ) as {
+      _meta?: {
+        ui?: { resourceUri?: string; visibility?: string[] };
+      };
+    } | undefined;
+    assert.match(String(setMode?._meta?.ui?.resourceUri), /^ui:\/\//);
+    assert.deepEqual(setMode?._meta?.ui?.visibility, ["model", "app"]);
+
+    const changed = (await client.callTool({
+      name: "set_output_mode",
+      arguments: { mode: "preview" },
+    })) as ToolResult;
+    assert.equal(changed.structuredContent?.mode, "preview");
+    assert.equal(changed._meta?.tool, "set_output_mode");
+    assert.equal(
+      (changed._meta?.card as { summary?: { mode?: string } } | undefined)
+        ?.summary?.mode,
+      "preview",
+    );
   } finally {
     await close();
   }

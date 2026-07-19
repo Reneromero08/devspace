@@ -84,16 +84,16 @@ sessions.
 
 ## Command Output Retention and Inline Modes
 
-Shell and process tools preserve complete stdout and stderr locally before constructing
-the MCP response. The response can then expose the output in one of four modes without
-making the local log the conversation transcript.
+Shell and process tools preserve stdout and stderr locally up to the configured storage
+ceiling before constructing the MCP response. The response can then expose the available
+output in one of four modes without making the local log the conversation transcript.
 
 | Mode | Behavior |
 | --- | --- |
 | `auto` | Return complete output below the soft inline ceiling; otherwise return a bounded head/tail preview plus an `outputId`. |
-| `full` | Request complete inline output. If it exceeds the hard inline ceiling, DevSpace refuses the full inline request and returns a preview plus an `outputId`. |
-| `preview` | Return a bounded head/tail preview and preserve the complete output under an `outputId`. |
-| `metadata` | Return only status, size, digest, retention metadata, and an `outputId`. |
+| `full` | Request complete inline output. An explicit per-call `maxInlineCharacters` is the ceiling for that call; otherwise the server hard ceiling applies. If the applicable ceiling is exceeded or complete output is not yet available, DevSpace returns a preview plus an `outputId`. |
+| `preview` | Return a bounded head/tail preview and preserve output under an `outputId` up to the storage ceiling. |
+| `metadata` | Omit the output body and return status, original counts, digest, retention metadata, and an `outputId`. Inline characters are zero and omitted characters equal the original count. |
 
 Full MCP hosts expose persistent UX actions:
 
@@ -155,9 +155,11 @@ Retrieve stored output in bounded character chunks:
 ```
 
 The dedicated `read_output` action and the five-tool virtual `read` route both return
-`nextOffset` and `complete`, so clients can reconstruct the full output and verify its
-digest without asking for one enormous MCP result. Output IDs are bound to the workspace
-that created them.
+`nextOffset` and `complete`. `complete: true` means the finalized locally preserved stream
+has been exhausted; `outputStoredCompletely` separately indicates whether it contains the
+entire original output. A capped preserved prefix therefore terminates cleanly with
+`complete: true` and `outputStoredCompletely: false`, while a running stream remains
+incomplete. Output IDs are bound to the workspace that created them.
 
 Configure initial defaults in `~/.devspace/config.json`:
 
@@ -183,7 +185,8 @@ create command-output records. Their native path, line, and pattern controls rem
 preferred way to narrow large inspection results.
 
 When widgets are set to `changes` or `off`, text-heavy tools omit unused card payloads
-instead of sending another preview to the UI.
+instead of sending another preview to the UI. `changes` mode still attaches the workspace
+and settings cards so output-mode controls remain interactive; `off` disables all cards.
 
 See [`output-modes-and-chatgpt-ux.md`](output-modes-and-chatgpt-ux.md) for natural-language
 selection rules, ChatGPT behavior, `read_output`, and calibration.
@@ -195,7 +198,7 @@ selection rules, ChatGPT behavior, `read_output`, and calibration.
 | Value | Behavior |
 | --- | --- |
 | `full` | Default. Widget UI is attached to exposed workspace, file, edit, and shell tools. |
-| `changes` | Enables the aggregate `show_changes` tool and attaches widget UI to `open_workspace` and `show_changes`. |
+| `changes` | Enables the aggregate `show_changes` tool and attaches widget UI to `open_workspace`, output settings, and `show_changes`. |
 | `off` | Disables widget UI. |
 
 ## Skills

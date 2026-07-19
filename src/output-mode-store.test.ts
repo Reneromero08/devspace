@@ -1,5 +1,10 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import {
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { OutputModeStore } from "./output-mode-store.js";
@@ -29,8 +34,15 @@ import { OutputModeStore } from "./output-mode-store.js";
   assert.equal(onDisk.mode, "full");
   assert.equal(onDisk.updatedAt, changed.updatedAt);
 
-  const restarted = new OutputModeStore(stateDir, "preview");
-  assert.equal(restarted.get().mode, "full");
+  const replaced = first.set("preview");
+  assert.equal(replaced.mode, "preview");
+  assert.equal(
+    readdirSync(stateDir).some((name) => name.endsWith(".tmp")),
+    false,
+  );
+
+  const restarted = new OutputModeStore(stateDir, "metadata");
+  assert.equal(restarted.get().mode, "preview");
   assert.equal(restarted.get().source, "persistent");
 }
 

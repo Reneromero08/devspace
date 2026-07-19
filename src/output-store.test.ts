@@ -49,10 +49,19 @@ assert.equal(capped.bytes, 16);
 assert.equal(capped.storedBytes, 8);
 assert.equal(capped.storedComplete, false);
 assert.equal(largeStore.readAll(capped.outputId, "ws_test"), undefined);
-assert.equal(
-  largeStore.readChunk(capped.outputId, "ws_test", 0, 20).text,
-  "🙂🙂",
+const cappedChunk = largeStore.readChunk(capped.outputId, "ws_test", 0, 20);
+assert.equal(cappedChunk.text, "🙂🙂");
+assert.equal(cappedChunk.returnedCharacters, 2);
+assert.equal(cappedChunk.nextOffset, 2);
+assert.equal(cappedChunk.complete, true);
+const cappedEnd = largeStore.readChunk(
+  capped.outputId,
+  "ws_test",
+  cappedChunk.nextOffset,
+  20,
 );
+assert.equal(cappedEnd.text, "");
+assert.equal(cappedEnd.complete, true);
 
 const filePath = join(root, "source.log");
 writeFileSync(filePath, "FILE_BEGIN\n" + "x".repeat(100) + "\nFILE_END", "utf8");
@@ -63,11 +72,27 @@ assert.equal(store.readAll(fileRecord.outputId, "ws_test"), readFileSync(filePat
 const writer = store.createWriter("ws_process", "exec_command");
 writer.append("one\n");
 writer.append("two");
-assert.equal(writer.snapshot().status, "running");
+const running = writer.snapshot();
+assert.equal(running.status, "running");
+const runningChunk = store.readChunk(
+  running.outputId,
+  "ws_process",
+  0,
+  100,
+);
+assert.equal(runningChunk.text, "one\ntwo");
+assert.equal(runningChunk.complete, false);
 const finalized = writer.finalize("complete");
 assert.equal(finalized.status, "complete");
 assert.equal(finalized.lines, 2);
 assert.equal(store.readAll(finalized.outputId, "ws_process"), "one\ntwo");
+
+const corrupt = store.storeText("ws_corrupt", "bash", "metadata-is-longer");
+writeFileSync(store.logPath(corrupt.outputId), "short", "utf8");
+assert.throws(
+  () => store.readChunk(corrupt.outputId, "ws_corrupt", 0, 100),
+  /shorter than its metadata record/,
+);
 
 let mutableNow = new Date("2026-07-19T00:00:00.000Z");
 const expiringStore = new OutputStore({

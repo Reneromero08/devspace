@@ -1,8 +1,8 @@
 # Output Modes and ChatGPT UX
 
 DevSpace separates command execution from how much output is inserted into a chat turn.
-The complete command stream can be preserved locally while the MCP response uses a full
-view, a bounded preview, or metadata only.
+Command output is preserved locally up to the configured storage ceiling while the MCP
+response uses a full view, a bounded preview, or metadata only.
 
 ## Output modes
 
@@ -13,9 +13,9 @@ tools, workspaces, ChatGPT conversations, and DevSpace restarts.
 | Mode | Behavior | Best use |
 | --- | --- | --- |
 | `auto` | Complete output below the soft ceiling; otherwise a bounded head/tail preview plus an `outputId`. | Default behavior. |
-| `full` | Complete inline output when the complete stored output fits under the hard ceiling. Otherwise DevSpace explicitly falls back to a preview and reports `fullInlineRefused: true`. | Evidence that must be visible in one turn. |
-| `preview` | Bounded head/tail preview plus an `outputId` for the complete preserved stream. | Verbose builds, audits, and long-running sessions. |
-| `metadata` | Status, counts, digest, retention, and `outputId` without the output body. | Quiet automation and polling. |
+| `full` | Complete inline output when the available complete output fits under the applicable ceiling. An explicit per-call `maxInlineCharacters` becomes the ceiling for that call; otherwise the server hard ceiling applies. DevSpace falls back explicitly and reports `fullInlineRefused: true`. | Evidence that must be visible in one turn. |
+| `preview` | Bounded head/tail preview plus an `outputId` for locally preserved output. | Verbose builds, audits, and long-running sessions. |
+| `metadata` | Status, original counts, digest, retention, and `outputId` without the output body. Inline characters are reported as zero and all original characters as omitted. | Quiet automation and polling. |
 
 ## Full MCP and frozen five-tool hosts
 
@@ -132,22 +132,28 @@ A five-tool host calls `read` with a virtual output path. For this virtual path 
 ```
 
 Both routes return `nextOffset`, `complete`, the digest, retention metadata, and storage
-status. Repeating from `nextOffset` reconstructs the preserved stream exactly. The
-output ID is restricted to the workspace that created it. Expired, unknown, and
+status. `complete: true` means the finalized locally available stream has been exhausted.
+`outputStoredCompletely: true` separately means that locally available stream contains
+the entire original output. When the storage ceiling was reached, retrieval terminates
+cleanly at the end of the preserved prefix with `outputStoredCompletely: false` rather
+than looping forever. A running stream never reports `complete: true`. Repeating from
+`nextOffset` reconstructs the locally preserved stream exactly. The output ID is
+restricted to the workspace that created it. Expired, malformed, unknown, and
 cross-workspace IDs fail explicitly.
 
 ## Card behavior
 
 Every workspace card is expandable, even when the project has no AGENTS files or skills.
 The expanded workspace card displays **Auto**, **Full**, **Preview**, and **Metadata**
-buttons and visibly identifies the active mode. The buttons call the already-approved
-`write` action through `devspace://settings/output-mode`, so they remain functional in a
-frozen five-tool ChatGPT snapshot.
+buttons and visibly identifies the active mode. Card buttons call the app-visible
+`set_output_mode` action directly. This remains separate from the model-facing frozen
+five-tool snapshot: conversational mode changes still use the virtual `write` route when
+the model cannot see the dedicated action.
 
-Dedicated `get_output_mode` and `set_output_mode` results use the same settings card when
-the host exposes those actions. Output widgets receive a bounded preview even in `full`
-mode so the same large result is not duplicated into both the model transcript and the
-embedded card.
+Dedicated `get_output_mode` and `set_output_mode` results use the same settings card in
+both `full` and `changes` widget modes. Output widgets receive a bounded preview even in
+`full` mode so the same large result is not duplicated into both the model transcript
+and the embedded card.
 
 ## Defaults are not host limits
 
@@ -187,7 +193,9 @@ It tests a matrix of output sizes, modes, and widget settings and records:
 - SHA-256 verification.
 
 The generated `local-mcp-summary.json` is valid evidence about DevSpace's local MCP
-implementation. It is not evidence about ChatGPT's private web-app thresholds.
+implementation. Calibration-created workspace, state, and config directories are removed
+on normal completion and process exit. The requested output directory is preserved. The
+dataset is not evidence about ChatGPT's private web-app thresholds.
 
 The generator also creates `chatgpt-soak-cases.jsonl`. That file is an observation
 template for end-to-end tests after the exact build is installed. The ChatGPT dataset

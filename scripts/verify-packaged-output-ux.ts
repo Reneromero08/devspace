@@ -20,10 +20,11 @@ interface ToolResult {
 
 function argument(name: string): string {
   const index = process.argv.indexOf(name);
-  if (index === -1 || !process.argv[index + 1]) {
-    throw new Error(`${name} is required.`);
+  const value = index === -1 ? undefined : process.argv[index + 1];
+  if (!value || value.startsWith("--")) {
+    throw new Error(`${name} requires a value.`);
   }
-  return resolve(String(process.argv[index + 1]));
+  return resolve(value);
 }
 
 function resultText(result: ToolResult): string {
@@ -67,6 +68,22 @@ async function reconstructWithFiveTools(
 }
 
 const packageRoot = argument("--package-root");
+const temporaryDirectories = new Set<string>();
+
+function makeTemporaryDirectory(prefix: string): string {
+  const directory = mkdtempSync(join(tmpdir(), prefix));
+  temporaryDirectories.add(directory);
+  return directory;
+}
+
+function cleanupTemporaryDirectories(): void {
+  for (const directory of temporaryDirectories) {
+    rmSync(directory, { recursive: true, force: true });
+  }
+  temporaryDirectories.clear();
+}
+
+process.once("exit", cleanupTemporaryDirectories);
 const packageJson = JSON.parse(
   readFileSync(join(packageRoot, "package.json"), "utf8"),
 ) as { version?: string };
@@ -83,9 +100,9 @@ const loadConfig = configModule.loadConfig as (
   env: NodeJS.ProcessEnv,
 ) => any;
 
-const workspaceRoot = mkdtempSync(join(tmpdir(), "devspace-package-workspace-"));
-const stateDir = mkdtempSync(join(tmpdir(), "devspace-package-state-"));
-const configDir = mkdtempSync(join(tmpdir(), "devspace-package-config-"));
+const workspaceRoot = makeTemporaryDirectory("devspace-package-workspace-");
+const stateDir = makeTemporaryDirectory("devspace-package-state-");
+const configDir = makeTemporaryDirectory("devspace-package-config-");
 writeFileSync(join(workspaceRoot, "README.md"), "package verification fixture\n", "utf8");
 
 const config = loadConfig({
@@ -132,6 +149,14 @@ try {
     "outputMode",
     "maxInlineCharacters",
   ]);
+  const setModeTool = listed.tools.find(
+    (tool) => tool.name === "set_output_mode",
+  ) as { _meta?: { ui?: { visibility?: string[] } } } | undefined;
+  const writeTool = listed.tools.find(
+    (tool) => tool.name === "write",
+  ) as { _meta?: { ui?: { visibility?: string[] } } } | undefined;
+  assert.deepEqual(setModeTool?._meta?.ui?.visibility, ["model", "app"]);
+  assert.deepEqual(writeTool?._meta?.ui?.visibility, ["model"]);
 
   const opened = (await client.callTool({
     name: "open_workspace",
@@ -172,6 +197,19 @@ try {
   assert.equal(inherited.structuredContent?.outputModeApplied, "full");
   assert.equal(resultText(inherited), expected);
 
+  const cappedFull = (await client.callTool({
+    name: "bash",
+    arguments: {
+      workspaceId,
+      command,
+      outputMode: "full",
+      maxInlineCharacters: 1_000,
+    },
+  })) as ToolResult;
+  assert.equal(cappedFull.structuredContent?.outputModeApplied, "preview");
+  assert.equal(cappedFull.structuredContent?.fullInlineRefused, true);
+  assert.equal(cappedFull.structuredContent?.inlineOutputCharacters, 1_000);
+
   const preview = (await client.callTool({
     name: "bash",
     arguments: {
@@ -188,6 +226,28 @@ try {
     outputId,
   );
   assert.equal(sha256(reconstructed), sha256(expected));
+
+  const metadata = (await client.callTool({
+    name: "bash",
+    arguments: {
+      workspaceId,
+      command,
+      outputMode: "metadata",
+    },
+  })) as ToolResult;
+  assert.match(resultText(metadata), /Output body omitted in metadata mode/);
+  assert.equal(metadata.structuredContent?.inlineOutputCharacters, 0);
+  assert.equal(metadata.structuredContent?.inlineOutputTruncated, true);
+
+  const malformedOutputPath = (await client.callTool({
+    name: "read",
+    arguments: {
+      workspaceId,
+      path: "devspace://outputs/%",
+    },
+  })) as ToolResult;
+  assert.equal(malformedOutputPath.isError, true);
+  assert.match(resultText(malformedOutputPath), /Invalid encoded DevSpace output path/);
 
   const restored = (await client.callTool({
     name: "write",
@@ -206,7 +266,12 @@ try {
     bashInputs: Object.keys(bashSchema.properties ?? {}),
     fiveToolModeSwitchVerified: true,
     inheritedFullVerified: true,
+    appVisibleModeActionVerified: true,
+    modelOnlyWriteVerified: true,
     oneCommandOverrideVerified: true,
+    explicitFullCapVerified: true,
+    metadataAccountingVerified: true,
+    malformedVirtualPathVerified: true,
     fiveToolReconstructionVerified: true,
     reconstructedSha256: sha256(reconstructed),
   }, null, 2));
@@ -214,7 +279,5 @@ try {
   await client.close();
   await runtime.server.close();
   runtime.close();
-  rmSync(workspaceRoot, { recursive: true, force: true });
-  rmSync(stateDir, { recursive: true, force: true });
-  rmSync(configDir, { recursive: true, force: true });
+  cleanupTemporaryDirectories();
 }

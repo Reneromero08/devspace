@@ -32,7 +32,7 @@ interface PresentOutputOptions {
 }
 
 const TRUNCATION_MARKER =
-  "\n... DevSpace inline preview truncated; use read_output or narrow the request to retrieve more ...\n";
+  "\n... DevSpace inline preview truncated; ask ChatGPT to continue the saved output or narrow the request ...\n";
 
 function codePoints(value: string): string[] {
   return Array.from(value);
@@ -139,16 +139,25 @@ export function presentOutput(
   const originalCharacters = characterLength(value);
   let appliedMode: OutputPresentation["appliedMode"];
   let fullInlineRefused = false;
+  let fullInlineRefusalReason: "unavailable" | "ceiling" | undefined;
   let preview: OutputPreview;
 
   if (requestedMode === "metadata") {
-    preview = createOutputPreview(value, Math.min(inlineLimit, originalCharacters || 1));
+    preview = {
+      text: "",
+      originalCharacters,
+      originalLines: lineCount(value),
+      inlineCharacters: 0,
+      omittedCharacters: originalCharacters,
+      truncated: originalCharacters > 0,
+    };
     appliedMode = "metadata";
   } else if (requestedMode === "full") {
     if (options.fullAvailable === false) {
       preview = createOutputPreview(value, inlineLimit);
       appliedMode = "preview";
       fullInlineRefused = true;
+      fullInlineRefusalReason = "unavailable";
     } else if (originalCharacters <= hardInlineLimit) {
       preview = createOutputPreview(value, Math.max(1, originalCharacters));
       appliedMode = "full";
@@ -156,6 +165,7 @@ export function presentOutput(
       preview = createOutputPreview(value, inlineLimit);
       appliedMode = "preview";
       fullInlineRefused = true;
+      fullInlineRefusalReason = "ceiling";
     }
   } else if (requestedMode === "preview") {
     preview = createOutputPreview(value, inlineLimit);
@@ -169,6 +179,8 @@ export function presentOutput(
     outputId: options.outputId,
     storedComplete: options.storedComplete,
     fullInlineRefused,
+    fullInlineRefusalReason,
+    metadataOnly: appliedMode === "metadata",
   });
   const text = appliedMode === "metadata"
     ? outputReceipt
@@ -191,11 +203,17 @@ export function outputReceiptText(
     outputId?: string;
     storedComplete?: boolean;
     fullInlineRefused?: boolean;
+    fullInlineRefusalReason?: "unavailable" | "ceiling";
+    metadataOnly?: boolean;
   } = {},
 ): string {
   const parts: string[] = [];
   if (status) parts.push(status);
-  if (!preview.truncated) {
+  if (options.metadataOnly) {
+    parts.push(
+      `Output body omitted in metadata mode (${preview.originalCharacters} characters, ${preview.originalLines} lines).`,
+    );
+  } else if (!preview.truncated) {
     parts.push(
       `Complete output is included inline (${preview.originalCharacters} characters, ${preview.originalLines} lines).`,
     );
@@ -204,8 +222,12 @@ export function outputReceiptText(
       `Inline output contains a bounded head/tail preview (${preview.inlineCharacters} of ${preview.originalCharacters} characters, ${preview.originalLines} original lines; ${preview.omittedCharacters} characters omitted).`,
     );
   }
-  if (options.fullInlineRefused) {
-    parts.push("Full inline output exceeded the configured hard ceiling.");
+  if (options.fullInlineRefusalReason === "unavailable") {
+    parts.push(
+      "Complete output is not yet available inline because the preserved output is incomplete or still running.",
+    );
+  } else if (options.fullInlineRefusalReason === "ceiling") {
+    parts.push("Full inline output exceeded the applicable inline ceiling.");
   }
   if (options.outputId) {
     parts.push(

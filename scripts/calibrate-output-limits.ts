@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { performance } from "node:perf_hooks";
@@ -59,11 +59,37 @@ const DEFAULT_SIZES = [
 ];
 const MODES: OutputMode[] = ["auto", "full", "preview", "metadata"];
 const WIDGET_MODES: Array<"off" | "full"> = ["off", "full"];
+const temporaryDirectories = new Set<string>();
+
+function makeTemporaryDirectory(prefix: string): string {
+  const directory = mkdtempSync(join(tmpdir(), prefix));
+  temporaryDirectories.add(directory);
+  return directory;
+}
+
+function cleanupTemporaryDirectories(): void {
+  for (const directory of temporaryDirectories) {
+    rmSync(directory, { recursive: true, force: true });
+  }
+  temporaryDirectories.clear();
+}
+
+process.once("exit", cleanupTemporaryDirectories);
+
+function flagValue(name: string): string | undefined {
+  const index = process.argv.indexOf(name);
+  if (index === -1) return undefined;
+  const value = process.argv[index + 1];
+  if (!value || value.startsWith("--")) {
+    throw new Error(`${name} requires a value.`);
+  }
+  return value;
+}
 
 function parseIntegerFlag(name: string, fallback: number): number {
-  const index = process.argv.indexOf(name);
-  if (index === -1) return fallback;
-  const value = Number(process.argv[index + 1]);
+  const rawValue = flagValue(name);
+  if (rawValue === undefined) return fallback;
+  const value = Number(rawValue);
   if (!Number.isInteger(value) || value < 1) {
     throw new Error(`${name} must be a positive integer.`);
   }
@@ -71,20 +97,20 @@ function parseIntegerFlag(name: string, fallback: number): number {
 }
 
 function parseStringFlag(name: string, fallback: string): string {
-  const index = process.argv.indexOf(name);
-  return index === -1 ? fallback : String(process.argv[index + 1]);
+  return flagValue(name) ?? fallback;
 }
 
 function parseSizesFlag(fallback: number[]): number[] {
-  const index = process.argv.indexOf("--sizes");
-  if (index === -1) return fallback;
-  const values = String(process.argv[index + 1] ?? "")
-    .split(",")
-    .map((value) => Number(value.trim()))
-    .filter((value) => Number.isFinite(value));
+  const rawValue = flagValue("--sizes");
+  if (rawValue === undefined) return fallback;
+  const entries = rawValue.split(",").map((value) => value.trim());
+  const values = entries.map((value) => Number(value));
   if (
-    values.length === 0 ||
-    values.some((value) => !Number.isInteger(value) || value < 1)
+    entries.length === 0 ||
+    entries.some((value) => value.length === 0) ||
+    values.some(
+      (value) => !Number.isFinite(value) || !Number.isInteger(value) || value < 1,
+    )
   ) {
     throw new Error("--sizes must be a comma-separated list of positive integers.");
   }
@@ -129,7 +155,9 @@ async function connectedClient(
   stateDir: string,
   widgets: "off" | "full",
 ) {
-  const configDir = mkdtempSync(join(tmpdir(), "devspace-output-calibration-config-"));
+  const configDir = makeTemporaryDirectory(
+    "devspace-output-calibration-config-",
+  );
   const config = loadConfig({
     DEVSPACE_CONFIG_DIR: configDir,
     DEVSPACE_ALLOWED_ROOTS: workspaceRoot,
@@ -238,12 +266,16 @@ const outputDir = resolve(
   ),
 );
 mkdirSync(outputDir, { recursive: true });
-const workspaceRoot = mkdtempSync(join(tmpdir(), "devspace-output-calibration-workspace-"));
+const workspaceRoot = makeTemporaryDirectory(
+  "devspace-output-calibration-workspace-",
+);
 writeFileSync(join(workspaceRoot, "README.md"), "output calibration fixture\n", "utf8");
 const rows: CalibrationRow[] = [];
 
 for (const widgets of WIDGET_MODES) {
-  const stateDir = mkdtempSync(join(tmpdir(), `devspace-output-calibration-state-${widgets}-`));
+  const stateDir = makeTemporaryDirectory(
+    `devspace-output-calibration-state-${widgets}-`,
+  );
   const { client, close } = await connectedClient(workspaceRoot, stateDir, widgets);
   try {
     const workspaceId = await openWorkspace(client, workspaceRoot);
@@ -392,3 +424,4 @@ const soakPath = join(outputDir, "chatgpt-soak-cases.jsonl");
 writeFileSync(soakPath, soakCases.map((row) => JSON.stringify(row)).join("\n") + "\n", "utf8");
 
 console.log(JSON.stringify({ jsonlPath, summaryPath, soakPath, summary }, null, 2));
+cleanupTemporaryDirectories();

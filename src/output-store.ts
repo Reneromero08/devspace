@@ -6,6 +6,7 @@ import {
   mkdirSync,
   openSync,
   readFileSync,
+  readSync,
   readdirSync,
   renameSync,
   rmSync,
@@ -74,11 +75,31 @@ function validateOutputId(outputId: string): void {
   }
 }
 
+function utf8CharacterByteLength(leadByte: number): number {
+  if (leadByte <= 0x7f) return 1;
+  if ((leadByte & 0xe0) === 0xc0) return 2;
+  if ((leadByte & 0xf0) === 0xe0) return 3;
+  if ((leadByte & 0xf8) === 0xf0) return 4;
+  throw new Error("Stored output contains invalid UTF-8.");
+}
+
+function validateUtf8Character(buffer: Buffer, offset: number, length: number): void {
+  for (let index = 1; index < length; index += 1) {
+    if ((buffer[offset + index] & 0xc0) !== 0x80) {
+      throw new Error("Stored output contains invalid UTF-8.");
+    }
+  }
+}
+
 export class OutputStore {
   readonly root: string;
   readonly retentionHours: number;
   readonly maxStoredOutputBytes: number;
   private readonly clock: () => Date;
+  private readonly characterByteOffsets = new Map<
+    string,
+    Map<number, number>
+  >();
 
   constructor(options: OutputStoreOptions) {
     this.root = options.root;
@@ -144,19 +165,16 @@ export class OutputStore {
       throw new Error("Output limit must be a positive integer.");
     }
     const record = this.get(outputId, workspaceId);
-    const text = existsSync(this.logPath(outputId))
-      ? readFileSync(this.logPath(outputId), "utf8")
-      : "";
-    const characters = Array.from(text);
-    const chunk = characters.slice(offset, offset + limit).join("");
-    const nextOffset = offset + characterLength(chunk);
+    const chunk = this.readStoredCharacterChunk(record, offset, limit);
     return {
       record,
-      text: chunk,
+      text: chunk.text,
       offset,
-      returnedCharacters: characterLength(chunk),
-      nextOffset,
-      complete: record.storedComplete && nextOffset >= record.characters,
+      returnedCharacters: chunk.returnedCharacters,
+      nextOffset: chunk.nextOffset,
+      complete:
+        record.status !== "running" &&
+        chunk.endByteOffset >= record.storedBytes,
     };
   }
 
@@ -207,6 +225,135 @@ export class OutputStore {
     return this.clock();
   }
 
+  private readStoredCharacterChunk(
+    record: StoredOutputRecord,
+    requestedOffset: number,
+    limit: number,
+  ): {
+    text: string;
+    returnedCharacters: number;
+    nextOffset: number;
+    endByteOffset: number;
+  } {
+    const offsets = this.characterByteOffsets.get(record.outputId) ?? new Map([
+      [0, 0],
+    ]);
+    this.characterByteOffsets.set(record.outputId, offsets);
+
+    let startingCharacterOffset = 0;
+    let startingByteOffset = 0;
+    const exactByteOffset = offsets.get(requestedOffset);
+    if (exactByteOffset !== undefined) {
+      startingCharacterOffset = requestedOffset;
+      startingByteOffset = exactByteOffset;
+    } else {
+      for (const [characterOffset, byteOffset] of offsets) {
+        if (
+          characterOffset <= requestedOffset &&
+          characterOffset > startingCharacterOffset
+        ) {
+          startingCharacterOffset = characterOffset;
+          startingByteOffset = byteOffset;
+        }
+      }
+    }
+
+    const fileDescriptor = openSync(this.logPath(record.outputId), "r");
+    const buffer = Buffer.allocUnsafe(64 * 1024 + 4);
+    let bufferOffset = 0;
+    let bufferLength = 0;
+    let readPosition = startingByteOffset;
+    let consumedByteOffset = startingByteOffset;
+    let characterOffset = startingCharacterOffset;
+    const outputCharacters: string[] = [];
+
+    const ensureBytes = (minimum: number): boolean => {
+      if (bufferLength - bufferOffset >= minimum) return true;
+      const remaining = bufferLength - bufferOffset;
+      if (remaining > 0) {
+        buffer.copy(buffer, 0, bufferOffset, bufferLength);
+      }
+      bufferOffset = 0;
+      bufferLength = remaining;
+
+      while (
+        bufferLength < minimum &&
+        readPosition < record.storedBytes
+      ) {
+        const availableCapacity = buffer.length - bufferLength;
+        const requestedBytes = Math.min(
+          64 * 1024,
+          availableCapacity,
+          record.storedBytes - readPosition,
+        );
+        const bytesRead = readSync(
+          fileDescriptor,
+          buffer,
+          bufferLength,
+          requestedBytes,
+          readPosition,
+        );
+        if (bytesRead <= 0) {
+          throw new Error(
+            "Stored output log is shorter than its metadata record.",
+          );
+        }
+        bufferLength += bytesRead;
+        readPosition += bytesRead;
+      }
+      return bufferLength - bufferOffset >= minimum;
+    };
+
+    const consumeCharacter = (): string | undefined => {
+      if (!ensureBytes(1)) return undefined;
+      const byteLength = utf8CharacterByteLength(buffer[bufferOffset]);
+      if (!ensureBytes(byteLength)) {
+        throw new Error("Stored output ends with incomplete UTF-8.");
+      }
+      validateUtf8Character(buffer, bufferOffset, byteLength);
+      const character = buffer.toString(
+        "utf8",
+        bufferOffset,
+        bufferOffset + byteLength,
+      );
+      bufferOffset += byteLength;
+      consumedByteOffset += byteLength;
+      characterOffset += 1;
+      return character;
+    };
+
+    try {
+      while (characterOffset < requestedOffset) {
+        if (consumeCharacter() === undefined) break;
+      }
+      if (characterOffset === requestedOffset) {
+        offsets.set(characterOffset, consumedByteOffset);
+      }
+
+      while (
+        characterOffset >= requestedOffset &&
+        outputCharacters.length < limit
+      ) {
+        const character = consumeCharacter();
+        if (character === undefined) break;
+        outputCharacters.push(character);
+      }
+      offsets.set(characterOffset, consumedByteOffset);
+    } finally {
+      closeSync(fileDescriptor);
+    }
+
+    return {
+      text: outputCharacters.join(""),
+      returnedCharacters: outputCharacters.length,
+      nextOffset:
+        characterOffset < requestedOffset
+          ? requestedOffset
+          : characterOffset,
+      endByteOffset: consumedByteOffset,
+    };
+  }
+
   private readRecord(outputId: string): StoredOutputRecord {
     const path = this.metadataPath(outputId);
     if (!existsSync(path)) throw new Error(`Unknown outputId: ${outputId}`);
@@ -215,6 +362,7 @@ export class OutputStore {
 
   private remove(outputId: string): void {
     validateOutputId(outputId);
+    this.characterByteOffsets.delete(outputId);
     rmSync(this.metadataPath(outputId), { force: true });
     rmSync(this.logPath(outputId), { force: true });
   }

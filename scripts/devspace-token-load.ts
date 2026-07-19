@@ -13,9 +13,15 @@ interface Options {
   lineWidthTokens: number;
 }
 
-function positiveInteger(value: string | undefined, fallback: number, name: string): number {
-  if (value === undefined) return fallback;
-  const parsed = Number(value);
+function optionValue(value: string | undefined, name: string): string {
+  if (!value || value.startsWith("--")) {
+    throw new Error(`${name} requires a value.`);
+  }
+  return value;
+}
+
+function positiveInteger(value: string | undefined, name: string): number {
+  const parsed = Number(optionValue(value, name));
   if (!Number.isSafeInteger(parsed) || parsed < 1) {
     throw new Error(`${name} must be a positive integer.`);
   }
@@ -33,30 +39,28 @@ function parseOptions(argv: string[]): Options {
     const value = argv[index + 1];
 
     if (argument === "--tokens") {
-      targetTokens = positiveInteger(value, DEFAULT_TARGET_TOKENS, "--tokens");
+      targetTokens = positiveInteger(value, "--tokens");
       index += 1;
       continue;
     }
     if (argument === "--id") {
-      if (!value?.trim()) throw new Error("--id must not be empty.");
-      id = value.trim().replace(/[^A-Za-z0-9._-]/g, "_");
+      id = optionValue(value, "--id")
+        .trim()
+        .replace(/[^A-Za-z0-9._-]/g, "_");
       index += 1;
       continue;
     }
     if (argument === "--shape") {
-      if (value !== "single-line" && value !== "lines") {
+      const shapeValue = optionValue(value, "--shape");
+      if (shapeValue !== "single-line" && shapeValue !== "lines") {
         throw new Error("--shape must be single-line or lines.");
       }
-      shape = value;
+      shape = shapeValue;
       index += 1;
       continue;
     }
     if (argument === "--line-width-tokens") {
-      lineWidthTokens = positiveInteger(
-        value,
-        DEFAULT_LINE_WIDTH_TOKENS,
-        "--line-width-tokens",
-      );
+      lineWidthTokens = positiveInteger(value, "--line-width-tokens");
       index += 1;
       continue;
     }

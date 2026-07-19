@@ -7,6 +7,8 @@ import {
   isShellTool,
   isStoredOutputTool,
   isToolName,
+  outputModeAppToolRequest,
+  summaryOutputMode,
 } from "./card-types.js";
 
 for (const tool of [
@@ -36,3 +38,13 @@ assert.equal(
 );
 assert.equal(isExpandableCard({ tool: "apply_patch" }), false);
 assert.equal(isExpandableCard({ tool: "open_workspace" }), true);
+assert.equal(
+  summaryOutputMode({ mode: "checkout", outputMode: "full" }),
+  "full",
+);
+assert.equal(summaryOutputMode({ mode: "preview" }), "preview");
+assert.equal(summaryOutputMode({ mode: "checkout" }), undefined);
+assert.deepEqual(outputModeAppToolRequest("metadata"), {
+  name: "set_output_mode",
+  arguments: { mode: "metadata" },
+});

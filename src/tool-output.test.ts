@@ -30,7 +30,7 @@ assert.equal(preview.inlineCharacters, 1_000);
 assert.equal(Array.from(preview.text).length, 1_000);
 assert.ok(preview.text.startsWith("HEAD-"));
 assert.ok(preview.text.endsWith("-TAIL"));
-assert.match(preview.text, /read_output/);
+assert.match(preview.text, /continue the saved output/);
 assert.match(outputReceiptText(preview, "Process exited with code 0."), /bounded head\/tail preview/);
 assert.match(outputReceiptText(preview, "Process exited with code 0."), /Process exited with code 0/);
 assert.deepEqual(outputMetadata(preview), {
@@ -70,7 +70,7 @@ const refused = presentOutput(large, {
 });
 assert.equal(refused.appliedMode, "preview");
 assert.equal(refused.fullInlineRefused, true);
-assert.match(refused.outputReceipt, /hard ceiling/);
+assert.match(refused.outputReceipt, /applicable inline ceiling/);
 
 const unavailableFull = presentOutput("retained-preview-only", {
   mode: "full",
@@ -82,6 +82,7 @@ const unavailableFull = presentOutput("retained-preview-only", {
 });
 assert.equal(unavailableFull.appliedMode, "preview");
 assert.equal(unavailableFull.fullInlineRefused, true);
+assert.match(unavailableFull.outputReceipt, /incomplete or still running/);
 assert.match(unavailableFull.outputReceipt, /incomplete/);
 
 const metadata = presentOutput(large, {
@@ -94,6 +95,14 @@ const metadata = presentOutput(large, {
 assert.equal(metadata.appliedMode, "metadata");
 assert.equal(metadata.text, metadata.outputReceipt);
 assert.doesNotMatch(metadata.text, /HEAD-/);
+assert.match(metadata.outputReceipt, /Output body omitted in metadata mode/);
+assert.deepEqual(outputMetadata(metadata.preview), {
+  outputCharacters: 20_010,
+  outputLines: 1,
+  inlineOutputCharacters: 0,
+  inlineOutputTruncated: true,
+  omittedOutputCharacters: 20_010,
+});
 
 const unicode = createOutputPreview("🙂".repeat(50), 20);
 assert.equal(unicode.originalCharacters, 50);
