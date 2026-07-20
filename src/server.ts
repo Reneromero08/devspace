@@ -67,7 +67,10 @@ type Transport = StreamableHTTPServerTransport;
 // session retention so abandoned MCP servers do not accumulate for the life of the process.
 const MCP_SESSION_IDLE_TIMEOUT_MS = 24 * 60 * 60 * 1_000;
 const MCP_SESSION_CLEANUP_INTERVAL_MS = 5 * 60 * 1_000;
-const WORKSPACE_APP_URI = "ui://devspace/workspace-app-1.1.0-fork.4.html";
+const WORKSPACE_APP_URI = "ui://devspace/workspace-app.html";
+const WORKSPACE_APP_COMPATIBILITY_URIS = [
+  "ui://devspace/workspace-app-1.1.0-fork.4.html",
+] as const;
 const WORKSPACE_APP_MANIFEST_ENTRY = "workspace-app.html";
 const WRITE_TOOL_ANNOTATIONS = {
   readOnlyHint: false,
@@ -1111,7 +1114,7 @@ function createMcpServer(
     {
       name: "devspace",
       title: "DevSpace",
-      version: "1.1.0-fork.4",
+      version: "1.1.0-fork.5",
       description:
         "Secure local coding workspace for MCP clients. Provides workspace-scoped file, search, edit, write, and shell tools.",
     },
@@ -1120,36 +1123,43 @@ function createMcpServer(
     },
   );
 
-  registerAppResource(
-    server,
-    "DevSpace Diff Card",
+  for (const [index, resourceUri] of [
     WORKSPACE_APP_URI,
-    {
-      description: "Interactive card for viewing DevSpace file diffs.",
-      _meta: {
-        ui: {
-          csp: appCsp(config),
+    ...WORKSPACE_APP_COMPATIBILITY_URIS,
+  ].entries()) {
+    registerAppResource(
+      server,
+      index === 0
+        ? "DevSpace Workspace Card"
+        : `DevSpace Workspace Card Compatibility ${index}`,
+      resourceUri,
+      {
+        description: "Read-only card for DevSpace workspace and tool results.",
+        _meta: {
+          ui: {
+            csp: appCsp(config),
+          },
         },
       },
-    },
-    async () => {
-      await assertWorkspaceAppAssets();
-      return {
-        contents: [
-          {
-            uri: WORKSPACE_APP_URI,
-            mimeType: RESOURCE_MIME_TYPE,
-            text: workspaceAppHtml(config),
-            _meta: {
-              ui: {
-                csp: appCsp(config),
+      async () => {
+        await assertWorkspaceAppAssets();
+        return {
+          contents: [
+            {
+              uri: resourceUri,
+              mimeType: RESOURCE_MIME_TYPE,
+              text: workspaceAppHtml(config),
+              _meta: {
+                ui: {
+                  csp: appCsp(config),
+                },
               },
             },
-          },
-        ],
-      };
-    },
-  );
+          ],
+        };
+      },
+    );
+  }
 
   registerAppTool(
     server,

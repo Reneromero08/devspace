@@ -160,10 +160,31 @@ try {
   assert.deepEqual(setModeTool?._meta?.ui?.visibility, ["model"]);
   assert.equal(
     setModeTool?._meta?.ui?.resourceUri,
-    "ui://devspace/workspace-app-1.1.0-fork.4.html",
+    "ui://devspace/workspace-app.html",
   );
   assert.equal(names.includes("set_output_mode_ui"), false);
   assert.deepEqual(writeTool?._meta?.ui?.visibility, ["model"]);
+
+  const resources = await client.listResources();
+  for (const resourceUri of [
+    "ui://devspace/workspace-app.html",
+    "ui://devspace/workspace-app-1.1.0-fork.4.html",
+  ]) {
+    const workspaceApp = resources.resources.find(
+      (resource) => resource.uri === resourceUri,
+    );
+    assert.equal(workspaceApp?.mimeType, "text/html;profile=mcp-app");
+    const workspaceTemplate = await client.readResource({ uri: resourceUri });
+    assert.equal(workspaceTemplate.contents.length, 1);
+    const workspaceTemplateContent = workspaceTemplate.contents[0];
+    assert.ok(workspaceTemplateContent && "text" in workspaceTemplateContent);
+    assert.equal(workspaceTemplateContent.uri, resourceUri);
+    assert.equal(
+      workspaceTemplateContent.mimeType,
+      "text/html;profile=mcp-app",
+    );
+    assert.match(workspaceTemplateContent.text, /<!doctype html>/i);
+  }
 
   const opened = (await client.callTool({
     name: "open_workspace",
@@ -275,7 +296,7 @@ try {
     inheritedFullVerified: true,
     modelSettingsVisibilityVerified: true,
     interactiveModeActionsRemoved: true,
-    versionedWorkspaceResourceVerified: true,
+    stableAndCompatibilityResourcesVerified: true,
     modelOnlyWriteVerified: true,
     oneCommandOverrideVerified: true,
     explicitFullCapVerified: true,

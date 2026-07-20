@@ -525,13 +525,34 @@ const command = `${node} -e "process.stdout.write('MCP_BEGIN\\n' + 'x'.repeat(50
     } | undefined;
     assert.equal(
       setMode?._meta?.ui?.resourceUri,
-      "ui://devspace/workspace-app-1.1.0-fork.4.html",
+      "ui://devspace/workspace-app.html",
     );
     assert.deepEqual(setMode?._meta?.ui?.visibility, ["model"]);
     assert.equal(
       tools.tools.some((tool) => tool.name === "set_output_mode_ui"),
       false,
     );
+
+    const resources = await client.listResources();
+    for (const resourceUri of [
+      "ui://devspace/workspace-app.html",
+      "ui://devspace/workspace-app-1.1.0-fork.4.html",
+    ]) {
+      const workspaceApp = resources.resources.find(
+        (resource) => resource.uri === resourceUri,
+      );
+      assert.equal(workspaceApp?.mimeType, "text/html;profile=mcp-app");
+      const workspaceTemplate = await client.readResource({ uri: resourceUri });
+      assert.equal(workspaceTemplate.contents.length, 1);
+      assert.equal(workspaceTemplate.contents[0]?.uri, resourceUri);
+      assert.equal(
+        workspaceTemplate.contents[0]?.mimeType,
+        "text/html;profile=mcp-app",
+      );
+      const workspaceTemplateContent = workspaceTemplate.contents[0];
+      assert.ok(workspaceTemplateContent && "text" in workspaceTemplateContent);
+      assert.match(workspaceTemplateContent.text, /<!doctype html>/i);
+    }
 
     const changed = (await client.callTool({
       name: "set_output_mode",

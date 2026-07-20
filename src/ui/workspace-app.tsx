@@ -63,7 +63,7 @@ async function boot(): Promise<void> {
   render();
 
   app = new App(
-    { name: "devspace-tool-cards", version: "1.1.0-fork.4" },
+    { name: "devspace-tool-cards", version: "1.1.0-fork.5" },
     {},
   );
 
