@@ -67,7 +67,7 @@ type Transport = StreamableHTTPServerTransport;
 // session retention so abandoned MCP servers do not accumulate for the life of the process.
 const MCP_SESSION_IDLE_TIMEOUT_MS = 24 * 60 * 60 * 1_000;
 const MCP_SESSION_CLEANUP_INTERVAL_MS = 5 * 60 * 1_000;
-const WORKSPACE_APP_URI = "ui://devspace/workspace-app.html";
+const WORKSPACE_APP_URI = "ui://devspace/workspace-app-1.1.0-fork.4.html";
 const WORKSPACE_APP_MANIFEST_ENTRY = "workspace-app.html";
 const WRITE_TOOL_ANNOTATIONS = {
   readOnlyHint: false,
@@ -135,16 +135,6 @@ interface ToolWidgetDescriptorMeta {
   _meta: ToolDefinitionMeta;
 }
 
-function appOnlyToolMeta(): ToolWidgetDescriptorMeta {
-  return {
-    _meta: {
-      ui: {
-        visibility: ["app"],
-      },
-    },
-  };
-}
-
 function shouldAttachWidget(mode: WidgetMode, kind: ToolWidgetKind): boolean {
   switch (mode) {
     case "off":
@@ -192,7 +182,6 @@ const toolNames = {
   openWorkspace: "open_workspace",
   getOutputMode: "get_output_mode",
   setOutputMode: "set_output_mode",
-  setOutputModeUi: "set_output_mode_ui",
   read: "read",
   readOutput: "read_output",
   write: "write",
@@ -1122,7 +1111,7 @@ function createMcpServer(
     {
       name: "devspace",
       title: "DevSpace",
-      version: "1.1.0-fork.3",
+      version: "1.1.0-fork.4",
       description:
         "Secure local coding workspace for MCP clients. Provides workspace-scoped file, search, edit, write, and shell tools.",
     },
@@ -1248,49 +1237,6 @@ function createMcpServer(
           },
           payload: { content: [textBlock(result)] },
         }),
-        structuredContent: {
-          result,
-          mode: snapshot.mode,
-          source: snapshot.source,
-          updatedAt: snapshot.updatedAt,
-          inlineOutputCharacters: config.inlineOutputCharacters,
-          hardInlineOutputCharacters: config.hardInlineOutputCharacters,
-        },
-      };
-    },
-  );
-
-  registerAppTool(
-    server,
-    toolNames.setOutputModeUi,
-    {
-      title: "Set output mode from card",
-      description:
-        "App-only control used by the embedded DevSpace settings card. Changes the persistent output mode without mounting another UI resource.",
-      inputSchema: {
-        mode: outputModeValueSchema.describe(
-          "Persistent output mode selected in the DevSpace card.",
-        ),
-      },
-      outputSchema: outputModeOutputSchema(),
-      ...appOnlyToolMeta(),
-      annotations: {
-        readOnlyHint: false,
-        destructiveHint: false,
-        idempotentHint: true,
-        openWorldHint: false,
-      },
-    },
-    async ({ mode }) => {
-      const previousMode = config.outputMode;
-      const snapshot = outputModeStore.set(mode);
-      config.outputMode = snapshot.mode;
-      const result =
-        previousMode === snapshot.mode
-          ? `DevSpace output mode remains ${snapshot.mode}.`
-          : `DevSpace output mode changed from ${previousMode} to ${snapshot.mode}.`;
-      return {
-        content: [textBlock(result)],
         structuredContent: {
           result,
           mode: snapshot.mode,

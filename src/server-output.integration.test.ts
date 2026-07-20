@@ -140,7 +140,7 @@ const command = `${node} -e "process.stdout.write('MCP_BEGIN\\n' + 'x'.repeat(50
     assert.equal(names.has("bash"), true);
     assert.equal(names.has("get_output_mode"), true);
     assert.equal(names.has("set_output_mode"), true);
-    assert.equal(names.has("set_output_mode_ui"), true);
+    assert.equal(names.has("set_output_mode_ui"), false);
     assert.equal(names.has("read_output"), true);
     const bashSchema = tools.tools.find((tool) => tool.name === "bash")?.inputSchema as {
       properties?: Record<string, unknown>;
@@ -159,13 +159,6 @@ const command = `${node} -e "process.stdout.write('MCP_BEGIN\\n' + 'x'.repeat(50
       _meta?: { ui?: { visibility?: string[] } };
     } | undefined;
     assert.deepEqual(readOutputTool?._meta?.ui?.visibility, ["model", "app"]);
-    const uiSetModeTool = tools.tools.find(
-      (entry) => entry.name === "set_output_mode_ui",
-    ) as {
-      _meta?: { ui?: { resourceUri?: string; visibility?: string[] } };
-    } | undefined;
-    assert.deepEqual(uiSetModeTool?._meta?.ui?.visibility, ["app"]);
-    assert.equal(uiSetModeTool?._meta?.ui?.resourceUri, undefined);
     const writeTool = tools.tools.find((entry) => entry.name === "write") as {
       _meta?: { ui?: { visibility?: string[] } };
     } | undefined;
@@ -176,19 +169,6 @@ const command = `${node} -e "process.stdout.write('MCP_BEGIN\\n' + 'x'.repeat(50
       arguments: {},
     })) as ToolResult;
     assert.equal(currentMode.structuredContent?.mode, "auto");
-
-    const appChanged = (await client.callTool({
-      name: "set_output_mode_ui",
-      arguments: { mode: "full" },
-    })) as ToolResult;
-    assert.equal(appChanged.structuredContent?.mode, "full");
-    assert.equal(appChanged._meta, undefined);
-    const appRestored = (await client.callTool({
-      name: "set_output_mode_ui",
-      arguments: { mode: "auto" },
-    })) as ToolResult;
-    assert.equal(appRestored.structuredContent?.mode, "auto");
-    assert.equal(appRestored._meta, undefined);
 
     const workspaceId = await openWorkspace(client, workspaceRoot);
 
@@ -543,24 +523,15 @@ const command = `${node} -e "process.stdout.write('MCP_BEGIN\\n' + 'x'.repeat(50
         ui?: { resourceUri?: string; visibility?: string[] };
       };
     } | undefined;
-    assert.match(String(setMode?._meta?.ui?.resourceUri), /^ui:\/\//);
+    assert.equal(
+      setMode?._meta?.ui?.resourceUri,
+      "ui://devspace/workspace-app-1.1.0-fork.4.html",
+    );
     assert.deepEqual(setMode?._meta?.ui?.visibility, ["model"]);
-    const appSetMode = tools.tools.find(
-      (tool) => tool.name === "set_output_mode_ui",
-    ) as {
-      _meta?: {
-        ui?: { resourceUri?: string; visibility?: string[] };
-      };
-    } | undefined;
-    assert.equal(appSetMode?._meta?.ui?.resourceUri, undefined);
-    assert.deepEqual(appSetMode?._meta?.ui?.visibility, ["app"]);
-
-    const appChanged = (await client.callTool({
-      name: "set_output_mode_ui",
-      arguments: { mode: "full" },
-    })) as ToolResult;
-    assert.equal(appChanged.structuredContent?.mode, "full");
-    assert.equal(appChanged._meta, undefined);
+    assert.equal(
+      tools.tools.some((tool) => tool.name === "set_output_mode_ui"),
+      false,
+    );
 
     const changed = (await client.callTool({
       name: "set_output_mode",

@@ -20,8 +20,6 @@ export type ToolName =
 export type HostContext = NonNullable<ReturnType<App["getHostContext"]>>;
 
 export type PatchOperation = "add" | "update" | "delete" | "move";
-export type OutputModeName = "auto" | "full" | "preview" | "metadata";
-
 export interface ToolResultCard {
   tool: ToolName;
   workspaceId?: string;
@@ -137,67 +135,6 @@ export function payloadText(payload: ToolPayload | undefined): string {
       .filter(Boolean)
       .join("\n\n") ?? ""
   );
-}
-
-export function outputModeAppToolRequest(mode: OutputModeName): {
-  name: "set_output_mode_ui";
-  arguments: { mode: OutputModeName };
-} {
-  return {
-    name: "set_output_mode_ui",
-    arguments: { mode },
-  };
-}
-
-export function applyOutputModeToCard(
-  card: ToolResultCard,
-  mode: OutputModeName,
-  details: {
-    source?: string;
-    inlineOutputCharacters?: number;
-    hardInlineOutputCharacters?: number;
-  } = {},
-): ToolResultCard {
-  const summary = { ...card.summary };
-  if (card.tool === "open_workspace") {
-    summary.outputMode = mode;
-  } else {
-    summary.mode = mode;
-  }
-  const nextCard: ToolResultCard = { ...card, summary };
-  if (isOutputModeTool(card.tool)) {
-    const status = [
-      `Current DevSpace output mode: ${mode}`,
-      `Source: ${details.source ?? "persistent"}`,
-      details.inlineOutputCharacters !== undefined
-        ? `Inline output characters: ${details.inlineOutputCharacters}`
-        : undefined,
-      details.hardInlineOutputCharacters !== undefined
-        ? `Hard inline output characters: ${details.hardInlineOutputCharacters}`
-        : undefined,
-    ].filter(Boolean).join("\n");
-    nextCard.payload = {
-      ...nextCard.payload,
-      content: [{ type: "text", text: status }],
-    };
-  }
-  return nextCard;
-}
-
-export function summaryOutputMode(
-  summary: Record<string, unknown> | undefined,
-): OutputModeName | undefined {
-  for (const candidate of [summary?.outputMode, summary?.mode]) {
-    if (
-      candidate === "auto" ||
-      candidate === "full" ||
-      candidate === "preview" ||
-      candidate === "metadata"
-    ) {
-      return candidate;
-    }
-  }
-  return undefined;
 }
 
 export function summaryNumber(

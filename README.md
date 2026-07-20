@@ -168,13 +168,12 @@ language. For a one-command override, DevSpace recognizes leading
 `DEVSPACE_MAX_INLINE_CHARACTERS=<number>` control assignments and removes them
 before executing the command.
 
-The expandable workspace card provides **Auto**, **Full**, **Preview**, and
-**Metadata** buttons even when the model does not expose dedicated setting
-actions. Button clicks use the app-only `set_output_mode_ui` action, which has no
-widget resource and updates the existing card in place. Conversational five-tool
-fallback requests still use `read` and `write`. When DevSpace
-abbreviates a command result, it explicitly says whether the full output was
-preserved and provides an output reference. You can then ask
+Output-mode cards are intentionally read-only. Change the persistent setting by
+asking ChatGPT to use auto, full, preview, or metadata mode. Frozen five-tool
+hosts perform that request through the virtual `read` and `write` routes returned
+by `open_workspace`. This avoids unsupported nested actions from embedded cards.
+When DevSpace abbreviates a command result, it explicitly says whether the full
+output was preserved and provides an output reference. You can then ask
 ChatGPT to continue it without rerunning the command. See
 [Output Modes and ChatGPT UX](docs/output-modes-and-chatgpt-ux.md) for the full
 behavior and configuration reference.

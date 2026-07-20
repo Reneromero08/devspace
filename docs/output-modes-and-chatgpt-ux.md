@@ -143,19 +143,16 @@ cross-workspace IDs fail explicitly.
 
 ## Card behavior
 
-Every workspace card is expandable, even when the project has no AGENTS files or skills.
-The expanded workspace card displays **Auto**, **Full**, **Preview**, and **Metadata**
-buttons and visibly identifies the active mode. Card buttons call the app-only
-`set_output_mode_ui` action. That action deliberately has no `resourceUri`, so a click
-updates the existing card in place instead of asking the host to mount a second widget.
-This remains separate from the model-facing frozen five-tool snapshot: conversational
-mode changes still use the virtual `write` route when the model cannot see the dedicated
-action.
+Workspace and output-mode cards are read-only. They display the active mode and explain
+that changes should be requested through ordinary chat language. DevSpace does not issue
+nested tool calls from these cards because some ChatGPT custom-app hosts reject that
+interaction before it reaches the MCP server.
 
-Dedicated `get_output_mode` and `set_output_mode` results use the same settings card in
-both `full` and `changes` widget modes. Output widgets receive a bounded preview even in
-`full` mode so the same large result is not duplicated into both the model transcript
-and the embedded card.
+The workspace app uses a versioned `ui://` resource URI so reconnecting after an upgrade
+cannot silently reuse an older cached iframe. Conversational changes continue to use the
+dedicated model action when available or the virtual `write` route in frozen five-tool
+hosts. Output widgets receive a bounded preview even in `full` mode so the same large
+result is not duplicated into both the model transcript and the embedded card.
 
 ## Defaults are not host limits
 

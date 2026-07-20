@@ -185,8 +185,8 @@ create command-output records. Their native path, line, and pattern controls rem
 preferred way to narrow large inspection results.
 
 When widgets are set to `changes` or `off`, text-heavy tools omit unused card payloads
-instead of sending another preview to the UI. `changes` mode still attaches the workspace
-and settings cards so output-mode controls remain interactive; `off` disables all cards.
+instead of sending another preview to the UI. `changes` mode still attaches read-only
+workspace and settings cards; `off` disables all cards.
 
 See [`output-modes-and-chatgpt-ux.md`](output-modes-and-chatgpt-ux.md) for natural-language
 selection rules, ChatGPT behavior, `read_output`, and calibration.

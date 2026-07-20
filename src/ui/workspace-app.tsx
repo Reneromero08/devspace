@@ -15,10 +15,7 @@ import {
   isToolName,
   isToolResultCard,
   isWriteTool,
-  applyOutputModeToCard,
-  outputModeAppToolRequest,
   payloadText,
-  summaryOutputMode,
   type HostContext,
   type ToolName,
   type ToolResultCard,
@@ -66,7 +63,7 @@ async function boot(): Promise<void> {
   render();
 
   app = new App(
-    { name: "devspace-tool-cards", version: "1.1.0-fork.3" },
+    { name: "devspace-tool-cards", version: "1.1.0-fork.4" },
     {},
   );
 
@@ -321,9 +318,6 @@ function renderWorkspacePayload(
       text: workspacePayloadText(workspaceCard),
     }),
   );
-  wrapper.append(
-    createOutputModeControls(summaryOutputMode(workspaceCard.summary)),
-  );
   container.replaceChildren(wrapper);
 }
 
@@ -338,99 +332,12 @@ function renderOutputModePayload(
     wrapper.append(element("p", { className: "output-mode-status", text: explanation }));
   }
   wrapper.append(
-    createOutputModeControls(summaryOutputMode(modeCard.summary)),
+    element("p", {
+      className: "output-mode-status",
+      text: "Change this setting by asking ChatGPT to set DevSpace to auto, full, preview, or metadata.",
+    }),
   );
   container.replaceChildren(wrapper);
-}
-
-function createOutputModeControls(
-  currentMode: "auto" | "full" | "preview" | "metadata" | undefined,
-): HTMLElement {
-  const controls = element("div", {
-    className: "output-mode-controls",
-  });
-  const modes = ["auto", "full", "preview", "metadata"] as const;
-  const labels: Record<(typeof modes)[number], string> = {
-    auto: "Auto",
-    full: "Full",
-    preview: "Preview",
-    metadata: "Metadata",
-  };
-
-  for (const mode of modes) {
-    const modeButton = element("button", {
-      className: `output-mode-button ${currentMode === mode ? "active" : ""}`,
-      type: "button",
-      text: labels[mode],
-      disabled: currentMode === mode,
-    });
-    modeButton.setAttribute("aria-pressed", String(currentMode === mode));
-    modeButton.addEventListener("click", () => {
-      void setOutputModeFromCard(mode, controls);
-    });
-    controls.append(modeButton);
-  }
-
-  return controls;
-}
-
-async function setOutputModeFromCard(
-  mode: "auto" | "full" | "preview" | "metadata",
-  controls: HTMLElement,
-): Promise<void> {
-  if (!app) return;
-  const buttons = Array.from(
-    controls.querySelectorAll<HTMLButtonElement>("button"),
-  );
-  for (const button of buttons) button.disabled = true;
-  controls.setAttribute("aria-busy", "true");
-
-  try {
-    const result = await app.callServerTool(
-      outputModeAppToolRequest(mode),
-    );
-    const structured = getStructuredContent<{
-      mode?: unknown;
-      source?: unknown;
-      result?: unknown;
-      inlineOutputCharacters?: unknown;
-      hardInlineOutputCharacters?: unknown;
-    }>(result);
-    if (result.isError) {
-      throw new Error(
-        typeof structured?.result === "string"
-          ? structured.result
-          : "DevSpace rejected the output-mode change.",
-      );
-    }
-    if (structured?.mode !== mode || !card) {
-      throw new Error("DevSpace returned an invalid output-mode result.");
-    }
-
-    card = applyOutputModeToCard(card, mode, {
-      source:
-        typeof structured.source === "string"
-          ? structured.source
-          : "persistent",
-      inlineOutputCharacters:
-        typeof structured.inlineOutputCharacters === "number"
-          ? structured.inlineOutputCharacters
-          : undefined,
-      hardInlineOutputCharacters:
-        typeof structured.hardInlineOutputCharacters === "number"
-          ? structured.hardInlineOutputCharacters
-          : undefined,
-    });
-    errorMessage = null;
-    render();
-  } catch (toolError) {
-    errorMessage = toolError instanceof Error
-      ? toolError.message
-      : "Unable to change the output mode.";
-    render();
-  } finally {
-    controls.removeAttribute("aria-busy");
-  }
 }
 
 function shouldUseHeavyPayload(card: ToolResultCard): boolean {
