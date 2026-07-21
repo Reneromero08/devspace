@@ -47,6 +47,7 @@ import { formatPathForPrompt } from "./skills.js";
 import { createWorkspaceStore } from "./workspace-store.js";
 import { formatAgentsPath, WorkspaceRegistry } from "./workspaces.js";
 import { summarizeLocalAgentProfile } from "./local-agent-profiles.js";
+import { toolResultReceipt } from "./tool-result.js";
 import {
   formatLocalAgentProviderAvailabilitySummary,
   getLocalAgentProviderAvailabilitySnapshot,
@@ -320,6 +321,10 @@ function contentText(content: ToolContent[]): string {
     .join("\n");
 }
 
+function contentReceipt(content: ToolContent[]): string {
+  return toolResultReceipt(contentText(content));
+}
+
 function toolErrorPreview(content: ToolContent[]): string | undefined {
   const text = contentText(content).replace(/\s+/g, " ").trim();
   if (!text) return undefined;
@@ -527,7 +532,7 @@ function processToolResponse(
       },
     },
     structuredContent: {
-      result,
+      result: toolResultReceipt(result),
       sessionId: snapshot.sessionId,
       running: snapshot.running,
       exitCode: snapshot.exitCode,
@@ -984,7 +989,7 @@ function createMcpServer(
           },
         },
         structuredContent: {
-          result: contentText(response.content),
+          result: contentReceipt(response.content),
         },
       };
     },
@@ -1355,7 +1360,7 @@ function createMcpServer(
             },
           },
           structuredContent: {
-            result: contentText(response.content),
+            result: contentReceipt(response.content),
           },
         };
       },
@@ -1425,7 +1430,7 @@ function createMcpServer(
             },
           },
           structuredContent: {
-            result: contentText(response.content),
+            result: contentReceipt(response.content),
           },
         };
       },
@@ -1491,7 +1496,7 @@ function createMcpServer(
             },
           },
           structuredContent: {
-            result: contentText(response.content),
+            result: contentReceipt(response.content),
           },
         };
       },
@@ -1583,7 +1588,7 @@ function createMcpServer(
           },
         },
         structuredContent: {
-          result: contentText(response.content),
+          result: contentReceipt(response.content),
         },
       };
     },

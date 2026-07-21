@@ -6,6 +6,7 @@ import {
   createLsTool,
   createReadTool,
   createWriteTool,
+  type BashOperations,
   type BashToolInput,
   type EditToolInput,
   type EditToolDetails,
@@ -17,6 +18,7 @@ import {
   type AgentToolResult,
 } from "@earendil-works/pi-coding-agent";
 import { resolveAllowedPath } from "./roots.js";
+import { createSafeBashOperations } from "./safe-bash-operations.js";
 
 type McpContent = { type: "text"; text: string } | { type: "image"; data: string; mimeType: string };
 export type ToolResponse<TDetails = unknown> = {
@@ -30,6 +32,8 @@ interface ToolContext {
   root: string;
   readRoots?: string[];
 }
+
+const safeBashOperations = createSafeBashOperations();
 
 function toMcpContent(result: AgentToolResult<unknown>): McpContent[] {
   return result.content.map((content) => {
@@ -118,8 +122,12 @@ export async function listDirectoryTool(input: LsToolInput, context: ToolContext
   return runTool((params) => tool.execute("list_directory", params), input, context);
 }
 
-export async function runShellTool(input: BashToolInput, context: ToolContext): Promise<ToolResponse> {
-  const tool = createBashTool(context.cwd);
+export async function runShellTool(
+  input: BashToolInput,
+  context: ToolContext,
+  operations: BashOperations = safeBashOperations,
+): Promise<ToolResponse> {
+  const tool = createBashTool(context.cwd, { operations });
   const timeout = input.timeout === undefined ? 30 : Math.min(input.timeout, 300);
 
   return runTool((params) => tool.execute("run_shell", params), {
