@@ -16,6 +16,7 @@
     "examples",
     "scripts",
     "skills",
+    "npm-shrinkwrap.json",
     "README.md"
   ],
   "publishConfig": {
