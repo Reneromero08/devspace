@@ -3,7 +3,12 @@ import { createHash } from "node:crypto";
 import { mkdtemp, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { InvalidGrantError, InvalidTokenError } from "@modelcontextprotocol/sdk/server/auth/errors.js";
+import {
+  InvalidGrantError,
+  InvalidRequestError,
+  InvalidTokenError,
+} from "@modelcontextprotocol/sdk/server/auth/errors.js";
+import { redirectUriMatches } from "@modelcontextprotocol/sdk/server/auth/handlers/authorize.js";
 import { databasePath, openDatabase } from "./db/client.js";
 import { SingleUserOAuthProvider } from "./oauth-provider.js";
 import { SqliteOAuthClientsStore, SqliteOAuthStore } from "./oauth-store.js";
@@ -21,6 +26,7 @@ const redirectUri = "https://chatgpt.com/connector_platform_oauth_redirect";
 
 try {
   await testDatabaseConfiguration(join(root, "database-configuration"));
+  testRedirectUriValidation(join(root, "redirect-validation"));
   testPersistenceAndTokenHashing(join(root, "persistence"));
   testExpiredTokenCleanup(join(root, "expiration"));
   testTransactionalTokenRotation(join(root, "rotation"));
@@ -52,6 +58,35 @@ async function testDatabaseConfiguration(stateDir: string): Promise<void> {
   if (process.platform !== "win32") {
     assert.equal((await stat(stateDir)).mode & 0o777, 0o700);
     assert.equal((await stat(databasePath(stateDir))).mode & 0o777, 0o600);
+  }
+}
+
+function testRedirectUriValidation(stateDir: string): void {
+  const store = new SqliteOAuthStore(stateDir);
+  const clients = new SqliteOAuthClientsStore(store, oauthConfig.allowedRedirectHosts);
+  const register = (uri: string) => clients.registerClient({ redirect_uris: [uri] });
+  const expectRejected = (uri: string) =>
+    assert.throws(() => register(uri), InvalidRequestError);
+
+  try {
+    expectRejected("http://chatgpt.com/connector_platform_oauth_redirect");
+    assert.ok(register("https://chatgpt.com/oauth/callback"));
+    assert.ok(register("http://localhost:3456/oauth/callback"));
+    assert.ok(register("http://127.0.0.1:3456/oauth/callback"));
+    assert.ok(register("http://[::1]:3456/oauth/callback"));
+    expectRejected("https://sub.chatgpt.com/oauth/callback");
+    expectRejected("http://unrelated.example/oauth/callback");
+    assert.equal(
+      redirectUriMatches(
+        "https://chatgpt.com/oauth/other",
+        "https://chatgpt.com/oauth/callback",
+      ),
+      false,
+    );
+    expectRejected("https://unrelated.example/oauth/callback");
+    assert.ok(register(redirectUri));
+  } finally {
+    store.close();
   }
 }
 
