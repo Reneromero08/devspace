@@ -7,6 +7,7 @@ import {
   createReadTool,
   createWriteTool,
   type BashOperations,
+  type BashToolDetails,
   type BashToolInput,
   type EditToolInput,
   type EditToolDetails,
@@ -126,12 +127,28 @@ export async function runShellTool(
   input: BashToolInput,
   context: ToolContext,
   operations: BashOperations = safeBashOperations,
-): Promise<ToolResponse> {
+): Promise<ToolResponse<BashToolDetails>> {
   const tool = createBashTool(context.cwd, { operations });
   const timeout = input.timeout === undefined ? 30 : Math.min(input.timeout, 300);
-
-  return runTool((params) => tool.execute("run_shell", params), {
-    command: input.command,
-    timeout,
-  }, context);
+  let latestDetails: BashToolDetails | undefined;
+  try {
+    const result = await tool.execute(
+      "run_shell",
+      { command: input.command, timeout },
+      undefined,
+      (update) => {
+        if (update.details) latestDetails = update.details;
+      },
+    );
+    return {
+      content: toMcpContent(result),
+      details: result.details,
+    };
+  } catch (error) {
+    return {
+      content: formatToolError(error),
+      details: latestDetails,
+      isError: true,
+    };
+  }
 }

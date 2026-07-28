@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { access, realpath } from "node:fs/promises";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { createMcpExpressApp } from "@modelcontextprotocol/sdk/server/express.js";
@@ -48,6 +49,12 @@ import { createWorkspaceStore } from "./workspace-store.js";
 import { formatAgentsPath, WorkspaceRegistry } from "./workspaces.js";
 import { summarizeLocalAgentProfile } from "./local-agent-profiles.js";
 import { toolResultReceipt } from "./tool-result.js";
+import { captureBashOutput } from "./bounded-output.js";
+import {
+  MAX_RETRIEVAL_LINES,
+  MAX_SEARCH_MATCHES,
+  OutputStore,
+} from "./output-store.js";
 import {
   formatLocalAgentProviderAvailabilitySummary,
   getLocalAgentProviderAvailabilitySnapshot,
@@ -158,6 +165,8 @@ function toolWidgetDescriptorMeta(
 
 const toolNames = {
   openWorkspace: "open_workspace",
+  readOutput: "read_output",
+  searchOutput: "search_output",
   read: "read",
   write: "write",
   edit: "edit",
@@ -199,7 +208,7 @@ function serverInstructions(config: ServerConfig): string {
 
   const agentsMd = `Follow instructions returned by ${toolNames.openWorkspace}. Before working under a path listed in availableAgentsFiles, use ${toolNames.read} to inspect that instruction file and follow it. `;
 
-  return `Use DevSpace as a local coding workspace. Call ${toolNames.openWorkspace} once per project folder or worktree to obtain a workspaceId. Reuse that same workspaceId for all later file, search, edit, write, show-changes, and shell tools in that folder; do not call ${toolNames.openWorkspace} again unless switching folders/worktrees, changing checkout/worktree mode, the workspaceId is rejected as unknown, or the user explicitly asks to reopen. ${agentsMd}${skills}${inspection}Prefer ${toolNames.edit} for targeted modifications, ${toolNames.write} only for new files or complete rewrites, and ${toolNames.shell} for tests, builds, git inspection, package scripts, and commands that are better executed by the shell. Do not create or modify files with ${toolNames.shell}; avoid shell redirection, heredocs, tee, sed -i, perl -i, node/python/ruby scripts, or any command whose purpose is to write project files.${showChangesInstruction}`;
+  return `Use DevSpace as a local coding workspace. Call ${toolNames.openWorkspace} once per project folder or worktree to obtain a workspaceId. Reuse that same workspaceId for all later file, search, edit, write, show-changes, and shell tools in that folder; do not call ${toolNames.openWorkspace} again unless switching folders/worktrees, changing checkout/worktree mode, the workspaceId is rejected as unknown, or the user explicitly asks to reopen. ${agentsMd}${skills}${inspection}Prefer ${toolNames.edit} for targeted modifications, ${toolNames.write} only for new files or complete rewrites, and ${toolNames.shell} for tests, builds, git inspection, package scripts, and commands that are better executed by the shell. When Bash returns an outputId, use ${toolNames.readOutput} for bounded line ranges or ${toolNames.searchOutput} for bounded exact-string searches instead of requesting the entire stored output inline. Do not create or modify files with ${toolNames.shell}; avoid shell redirection, heredocs, tee, sed -i, perl -i, node/python/ruby scripts, or any command whose purpose is to write project files.${showChangesInstruction}`;
 }
 
 function formatVisibleAgent(agent: {
@@ -692,6 +701,7 @@ function createMcpServer(
   workspaces: WorkspaceRegistry,
   reviewCheckpoints: ReturnType<typeof createReviewCheckpointManager>,
   processSessions: ProcessSessionManager,
+  outputStore: OutputStore,
   localAgentProviders: LocalAgentProviderAvailability[],
 ): McpServer {
   const server = new McpServer(
@@ -893,6 +903,169 @@ function createMcpServer(
           agents: visibleAgents,
           skillDiagnostics: workspace.skillDiagnostics,
           instruction,
+        },
+      };
+    },
+  );
+
+  registerAppTool(
+    server,
+    toolNames.readOutput,
+    {
+      title: "Read stored command output",
+      description:
+        "Read a bounded line or raw-byte range from complete Bash output previously preserved by DevSpace. Requires the opaque outputId and originating workspaceId. Returns at most 200 lines and 32 KiB. Pass startByte to select byte mode; otherwise line mode is used.",
+      inputSchema: {
+        workspaceId: z.string().describe("Workspace identifier that produced the output."),
+        outputId: z.string().describe("Opaque output identifier returned by Bash."),
+        startLine: z.number().int().positive().optional().describe("1-indexed first line. Defaults to 1."),
+        maxLines: z.number().int().positive().max(MAX_RETRIEVAL_LINES).optional()
+          .describe(`Maximum lines to return. Defaults to 100; maximum ${MAX_RETRIEVAL_LINES}.`),
+        startByte: z.number().int().nonnegative().optional()
+          .describe("Zero-indexed raw byte offset. When present, byte mode is used."),
+        maxBytes: z.number().int().min(4).max(32 * 1024).optional()
+          .describe("Maximum UTF-8 bytes in byte mode. Defaults to and cannot exceed 32768; minimum 4."),
+      },
+      outputSchema: resultOutputSchema({
+        outputId: z.string(),
+        mode: z.enum(["lines", "bytes"]),
+        startLine: z.number().int().positive().optional(),
+        endLine: z.number().int().nonnegative().optional(),
+        returnedLines: z.number().int().nonnegative().optional(),
+        startByte: z.number().int().nonnegative().optional(),
+        endByte: z.number().int().nonnegative().optional(),
+        returnedBytes: z.number().int().nonnegative(),
+        nextLine: z.number().int().positive().optional(),
+        nextByte: z.number().int().nonnegative().optional(),
+        complete: z.boolean(),
+        originalBytes: z.number().int().nonnegative(),
+        originalLines: z.number().int().nonnegative(),
+        sha256: z.string(),
+        completeOutputStored: z.boolean(),
+        expiresAt: z.string(),
+      }),
+      _meta: {},
+      annotations: { readOnlyHint: true },
+    },
+    async ({
+      workspaceId,
+      outputId,
+      startLine = 1,
+      maxLines = 100,
+      startByte,
+      maxBytes,
+    }) => {
+      workspaces.getWorkspace(workspaceId);
+      if (startByte !== undefined) {
+        const range = outputStore.readBytes(
+          outputId,
+          workspaceId,
+          startByte,
+          maxBytes,
+        );
+        const result = range.text || "(no output in requested byte range)";
+        return {
+          content: [textBlock(result)],
+          structuredContent: {
+            result: toolResultReceipt(result),
+            outputId,
+            mode: "bytes" as const,
+            startByte: range.startByte,
+            endByte: range.endByte,
+            returnedBytes: range.returnedBytes,
+            nextByte: range.nextByte,
+            complete: range.complete,
+            originalBytes: range.record.bytes,
+            originalLines: range.record.lines,
+            sha256: range.record.sha256,
+            completeOutputStored: range.record.storedComplete,
+            expiresAt: range.record.expiresAt,
+          },
+        };
+      }
+      const range = outputStore.readLines(
+        outputId,
+        workspaceId,
+        startLine,
+        maxLines,
+      );
+      const result = range.text || "(no output in requested line range)";
+      return {
+        content: [textBlock(result)],
+        structuredContent: {
+          result: toolResultReceipt(result),
+          outputId,
+          mode: "lines" as const,
+          startLine: range.startLine,
+          endLine: range.endLine,
+          returnedLines: range.returnedLines,
+          returnedBytes: range.returnedBytes,
+          nextLine: range.nextLine,
+          complete: range.complete,
+          originalBytes: range.record.bytes,
+          originalLines: range.record.lines,
+          sha256: range.record.sha256,
+          completeOutputStored: range.record.storedComplete,
+          expiresAt: range.record.expiresAt,
+        },
+      };
+    },
+  );
+
+  registerAppTool(
+    server,
+    toolNames.searchOutput,
+    {
+      title: "Search stored command output",
+      description:
+        "Search preserved Bash output for an exact string. The query, match count, returned lines, and returned bytes are bounded; regular expressions and filesystem paths are not accepted.",
+      inputSchema: {
+        workspaceId: z.string().describe("Workspace identifier that produced the output."),
+        outputId: z.string().describe("Opaque output identifier returned by Bash."),
+        query: z.string().min(1).max(256).describe("Exact case-sensitive string to find."),
+        maxMatches: z.number().int().positive().max(MAX_SEARCH_MATCHES).optional()
+          .describe(`Maximum matches to return. Defaults to 20; maximum ${MAX_SEARCH_MATCHES}.`),
+      },
+      outputSchema: resultOutputSchema({
+        outputId: z.string(),
+        query: z.string(),
+        matchCount: z.number().int().nonnegative(),
+        returnedBytes: z.number().int().nonnegative(),
+        limited: z.boolean(),
+        originalBytes: z.number().int().nonnegative(),
+        originalLines: z.number().int().nonnegative(),
+        sha256: z.string(),
+        completeOutputStored: z.boolean(),
+        expiresAt: z.string(),
+      }),
+      _meta: {},
+      annotations: { readOnlyHint: true },
+    },
+    async ({ workspaceId, outputId, query, maxMatches = 20 }) => {
+      workspaces.getWorkspace(workspaceId);
+      const search = outputStore.search(
+        outputId,
+        workspaceId,
+        query,
+        maxMatches,
+      );
+      const result = search.matches.length === 0
+        ? "(no matches)"
+        : search.matches.map((match) => `${match.line}:${match.text}`).join("\n");
+      return {
+        content: [textBlock(result)],
+        structuredContent: {
+          result: toolResultReceipt(result),
+          outputId,
+          query,
+          matchCount: search.matches.length,
+          returnedBytes: search.returnedBytes,
+          limited: search.limited,
+          originalBytes: search.record.bytes,
+          originalLines: search.record.lines,
+          sha256: search.record.sha256,
+          completeOutputStored: search.record.storedComplete,
+          expiresAt: search.record.expiresAt,
         },
       };
     },
@@ -1534,7 +1707,19 @@ function createMcpServer(
           .optional()
           .describe("Timeout in seconds. Defaults to 30, max 300."),
       },
-      outputSchema: resultOutputSchema(),
+      outputSchema: resultOutputSchema({
+        outputId: z.string().optional(),
+        status: z.enum(["complete"]).optional(),
+        termination: z.enum(["success", "error"]).optional(),
+        originalBytes: z.number().int().nonnegative().optional(),
+        originalLines: z.number().int().nonnegative().optional(),
+        sha256: z.string().optional(),
+        previewBytes: z.number().int().nonnegative().optional(),
+        previewDescription: z.string().optional(),
+        expiresAt: z.string().optional(),
+        streamsMerged: z.boolean().optional(),
+        completeOutputStored: z.boolean().optional(),
+      }),
       ...toolWidgetDescriptorMeta(config, "shell"),
       annotations: SHELL_TOOL_ANNOTATIONS,
     },
@@ -1545,10 +1730,16 @@ function createMcpServer(
         workspace,
         workingDirectory,
       );
-      const response = await runShellTool(input, {
+      const rawResponse = await runShellTool(input, {
         cwd,
         root: workspace.root,
       });
+      const captured = captureBashOutput(
+        outputStore,
+        workspaceId,
+        rawResponse,
+      );
+      const response = captured.response;
 
       if (response.isError) {
         logFailedToolResponse(config, {
@@ -1558,7 +1749,7 @@ function createMcpServer(
           command: input.command,
           commandLength: input.command.length,
         }, response.content, startedAt);
-        return response;
+        if (!captured.metadata) return response;
       }
 
       const summary = {
@@ -1566,15 +1757,17 @@ function createMcpServer(
         workingDirectory: workingDirectory ?? ".",
         ...textSummary(response.content),
       };
-      logToolCall(config, {
-        tool: toolNames.shell,
-        workspaceId,
-        workingDirectory: workingDirectory ?? ".",
-        command: input.command,
-        commandLength: input.command.length,
-        success: true,
-        durationMs: Math.round(performance.now() - startedAt),
-      });
+      if (!response.isError) {
+        logToolCall(config, {
+          tool: toolNames.shell,
+          workspaceId,
+          workingDirectory: workingDirectory ?? ".",
+          command: input.command,
+          commandLength: input.command.length,
+          success: true,
+          durationMs: Math.round(performance.now() - startedAt),
+        });
+      }
 
       return {
         ...response,
@@ -1589,6 +1782,7 @@ function createMcpServer(
         },
         structuredContent: {
           result: contentReceipt(response.content),
+          ...captured.metadata,
         },
       };
     },
@@ -1600,6 +1794,29 @@ function createMcpServer(
   }
 
   return server;
+}
+
+export function createMcpServerForTesting(config: ServerConfig): {
+  server: McpServer;
+  close(): void;
+} {
+  const workspaceStore = createWorkspaceStore(config.stateDir);
+  const workspaces = new WorkspaceRegistry(config, workspaceStore);
+  const outputStore = new OutputStore({
+    root: join(config.stateDir, "outputs"),
+  });
+  const server = createMcpServer(
+    config,
+    workspaces,
+    createReviewCheckpointManager(),
+    new ProcessSessionManager(),
+    outputStore,
+    [],
+  );
+  return {
+    server,
+    close: () => workspaceStore.close?.(),
+  };
 }
 
 export function createServer(config = loadConfig()): RunningServer {
@@ -1623,6 +1840,9 @@ export function createServer(config = loadConfig()): RunningServer {
   const workspaces = new WorkspaceRegistry(config, workspaceStore);
   const reviewCheckpoints = createReviewCheckpointManager();
   const processSessions = new ProcessSessionManager();
+  const outputStore = new OutputStore({
+    root: join(config.stateDir, "outputs"),
+  });
   const localAgentProviders = config.subagents
     ? getLocalAgentProviderAvailabilitySnapshot()
     : [];
@@ -1785,6 +2005,7 @@ export function createServer(config = loadConfig()): RunningServer {
           workspaces,
           reviewCheckpoints,
           processSessions,
+          outputStore,
           localAgentProviders,
         );
         await server.connect(transport);
