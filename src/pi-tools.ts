@@ -26,12 +26,14 @@ export type ToolResponse<TDetails = unknown> = {
   content: McpContent[];
   details?: TDetails;
   isError?: boolean;
+  termination?: "cancelled";
 };
 
 interface ToolContext {
   cwd: string;
   root: string;
   readRoots?: string[];
+  signal?: AbortSignal;
 }
 
 const safeBashOperations = createSafeBashOperations();
@@ -135,7 +137,7 @@ export async function runShellTool(
     const result = await tool.execute(
       "run_shell",
       { command: input.command, timeout },
-      undefined,
+      context.signal,
       (update) => {
         if (update.details) latestDetails = update.details;
       },
@@ -149,6 +151,7 @@ export async function runShellTool(
       content: formatToolError(error),
       details: latestDetails,
       isError: true,
+      termination: context.signal?.aborted ? "cancelled" : undefined,
     };
   }
 }

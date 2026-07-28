@@ -14,7 +14,7 @@ export interface BoundedOutputMetadata {
   outputBytes: number;
   outputLines: number;
   outputSha256?: string;
-  termination: "success" | "error";
+  termination: "success" | "error" | "cancelled";
   previewBytes: number;
   previewLines: number;
   previewRanges: OutputPreviewRange[];
@@ -62,7 +62,7 @@ function withoutPiPathFooter(value: string, fullOutputPath: string): string {
 function metadataFor(
   record: StoredOutputRecord,
   preview: OutputPreview,
-  isError: boolean,
+  response: ToolResponse,
 ): BoundedOutputMetadata {
   return {
     outputId: record.outputId,
@@ -70,7 +70,8 @@ function metadataFor(
     outputBytes: record.bytes,
     outputLines: record.lines,
     outputSha256: record.sha256,
-    termination: isError ? "error" : "success",
+    termination: response.termination ??
+      (response.isError === true ? "error" : "success"),
     previewBytes: preview.bytes,
     previewLines: preview.lines,
     previewRanges: preview.ranges,
@@ -110,7 +111,7 @@ export function captureBashOutput(
   try {
     const record = store.importPiBashOutput(workspaceId, details.fullOutputPath);
     const preview = store.preview(record);
-    const metadata = metadataFor(record, preview, response.isError === true);
+    const metadata = metadataFor(record, preview, response);
     return {
       record,
       metadata,
@@ -132,7 +133,8 @@ export function captureBashOutput(
       outputStoredCompletely: false,
       outputBytes: details.truncation.totalBytes,
       outputLines: details.truncation.totalLines,
-      termination: response.isError === true ? "error" : "success",
+      termination: response.termination ??
+        (response.isError === true ? "error" : "success"),
       previewBytes: Buffer.byteLength(preview, "utf8"),
       previewLines: countLines(preview),
       previewRanges: [],

@@ -1749,7 +1749,7 @@ function createMcpServer(
         outputBytes: z.number().int().nonnegative().optional(),
         outputLines: z.number().int().nonnegative().optional(),
         outputSha256: z.string().optional(),
-        termination: z.enum(["success", "error"]).optional(),
+        termination: z.enum(["success", "error", "cancelled"]).optional(),
         previewBytes: z.number().int().nonnegative().optional(),
         previewLines: z.number().int().nonnegative().optional(),
         previewRanges: z.array(z.object({
@@ -1764,7 +1764,7 @@ function createMcpServer(
       ...toolWidgetDescriptorMeta(config, "shell"),
       annotations: SHELL_TOOL_ANNOTATIONS,
     },
-    async ({ workspaceId, workingDirectory, ...input }) => {
+    async ({ workspaceId, workingDirectory, ...input }, extra) => {
       const startedAt = performance.now();
       const workspace = workspaces.getWorkspace(workspaceId);
       const cwd = workspaces.resolveWorkingDirectory(
@@ -1774,6 +1774,7 @@ function createMcpServer(
       const rawResponse = await runShellTool(input, {
         cwd,
         root: workspace.root,
+        signal: extra.signal,
       });
       const captured = captureBashOutput(
         outputStore,
@@ -1781,6 +1782,7 @@ function createMcpServer(
         rawResponse,
       );
       const response = captured.response;
+      const { termination: _termination, ...publicResponse } = response;
 
       if (response.isError) {
         logFailedToolResponse(config, {
@@ -1790,7 +1792,7 @@ function createMcpServer(
           command: input.command,
           commandLength: input.command.length,
         }, response.content, startedAt);
-        if (!captured.metadata) return response;
+        if (!captured.metadata) return publicResponse;
       }
 
       const summary = {
@@ -1811,7 +1813,7 @@ function createMcpServer(
       }
 
       return {
-        ...response,
+        ...publicResponse,
         _meta: {
           tool: toolNames.shell,
           card: {
