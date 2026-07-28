@@ -134,6 +134,12 @@ such as `rg`, `find`, and `ls` for search and directory inspection.
 
 Use `DEVSPACE_TOOL_MODE=full` to restore dedicated search and directory tools.
 
+Large Bash results may also expose `read_output` and `search_output`. Complete
+output stays in DevSpace's private store; prefer its hash and dimensions plus a
+targeted search or read instead of reconstructing the full output in the chat.
+See [Bounded Bash Output Retrieval](bounded-output-retrieval.md) for limits and
+the deployment-time ChatGPT action refresh checklist.
+
 The experimental Codex-style surface is enabled with
 `DEVSPACE_TOOL_MODE=codex`. It exposes:
 

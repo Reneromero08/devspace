@@ -51,6 +51,11 @@ import { summarizeLocalAgentProfile } from "./local-agent-profiles.js";
 import { toolResultReceipt } from "./tool-result.js";
 import { captureBashOutput } from "./bounded-output.js";
 import {
+  DEFAULT_RETRIEVAL_BYTES,
+  DEFAULT_RETRIEVAL_LINES,
+  DEFAULT_SEARCH_BYTES,
+  DEFAULT_SEARCH_MATCHES,
+  MAX_RETRIEVAL_BYTES,
   MAX_RETRIEVAL_LINES,
   MAX_SEARCH_MATCHES,
   OutputStore,
@@ -85,6 +90,12 @@ const SHELL_TOOL_ANNOTATIONS = {
   destructiveHint: true,
   idempotentHint: false,
   openWorldHint: true,
+};
+const RETRIEVAL_TOOL_ANNOTATIONS = {
+  readOnlyHint: true,
+  destructiveHint: false,
+  idempotentHint: true,
+  openWorldHint: false,
 };
 
 interface RunningServer {
@@ -208,7 +219,7 @@ function serverInstructions(config: ServerConfig): string {
 
   const agentsMd = `Follow instructions returned by ${toolNames.openWorkspace}. Before working under a path listed in availableAgentsFiles, use ${toolNames.read} to inspect that instruction file and follow it. `;
 
-  return `Use DevSpace as a local coding workspace. Call ${toolNames.openWorkspace} once per project folder or worktree to obtain a workspaceId. Reuse that same workspaceId for all later file, search, edit, write, show-changes, and shell tools in that folder; do not call ${toolNames.openWorkspace} again unless switching folders/worktrees, changing checkout/worktree mode, the workspaceId is rejected as unknown, or the user explicitly asks to reopen. ${agentsMd}${skills}${inspection}Prefer ${toolNames.edit} for targeted modifications, ${toolNames.write} only for new files or complete rewrites, and ${toolNames.shell} for tests, builds, git inspection, package scripts, and commands that are better executed by the shell. When Bash returns an outputId, use ${toolNames.readOutput} for bounded line ranges or ${toolNames.searchOutput} for bounded exact-string searches instead of requesting the entire stored output inline. Do not create or modify files with ${toolNames.shell}; avoid shell redirection, heredocs, tee, sed -i, perl -i, node/python/ruby scripts, or any command whose purpose is to write project files.${showChangesInstruction}`;
+  return `Use DevSpace as a local coding workspace. Call ${toolNames.openWorkspace} once per project folder or worktree to obtain a workspaceId. Reuse that same workspaceId for all later file, search, edit, write, show-changes, and shell tools in that folder; do not call ${toolNames.openWorkspace} again unless switching folders/worktrees, changing checkout/worktree mode, the workspaceId is rejected as unknown, or the user explicitly asks to reopen. ${agentsMd}${skills}${inspection}Prefer ${toolNames.edit} for targeted modifications, ${toolNames.write} only for new files or complete rewrites, and ${toolNames.shell} for tests, builds, git inspection, package scripts, and commands that are better executed by the shell. Large Bash output remains outside immediate model context by design. When Bash returns an outputId, prefer its hash and dimensions plus targeted ${toolNames.searchOutput} calls; use ${toolNames.readOutput} only for ranges needed by the current task. Do not automatically paginate or reconstruct the complete output. Do not create or modify files with ${toolNames.shell}; avoid shell redirection, heredocs, tee, sed -i, perl -i, node/python/ruby scripts, or any command whose purpose is to write project files.${showChangesInstruction}`;
 }
 
 function formatVisibleAgent(agent: {
@@ -914,17 +925,19 @@ function createMcpServer(
     {
       title: "Read stored command output",
       description:
-        "Read a bounded line or raw-byte range from complete Bash output previously preserved by DevSpace. Requires the opaque outputId and originating workspaceId. Returns at most 200 lines and 32 KiB. Pass startByte to select byte mode; otherwise line mode is used.",
+        "Read one bounded line or byte range from stored Bash output. The outputId is opaque, is not a filesystem path, is bound to its originating workspace, and expires. Do not automatically paginate or repeatedly call read_output to reconstruct an entire stored output. Prefer complete-output metadata and search_output first; read only ranges needed for the current task, using first or final chunks to check boundary markers. Use SHA-256, line count, and byte count to verify completeness. Large output remains outside immediate model context by design. A returned chunk is not necessarily the complete output. Defaults are 100 lines and 8 KiB; explicit requests above 200 lines or 32 KiB are rejected.",
       inputSchema: {
         workspaceId: z.string().describe("Workspace identifier that produced the output."),
         outputId: z.string().describe("Opaque output identifier returned by Bash."),
         startLine: z.number().int().positive().optional().describe("1-indexed first line. Defaults to 1."),
-        maxLines: z.number().int().positive().max(MAX_RETRIEVAL_LINES).optional()
-          .describe(`Maximum lines to return. Defaults to 100; maximum ${MAX_RETRIEVAL_LINES}.`),
+        maxLines: z.number().int().positive().max(MAX_RETRIEVAL_LINES)
+          .default(DEFAULT_RETRIEVAL_LINES)
+          .describe(`Maximum lines to return. Default ${DEFAULT_RETRIEVAL_LINES}; hard maximum ${MAX_RETRIEVAL_LINES}. Excessive requests are rejected.`),
         startByte: z.number().int().nonnegative().optional()
           .describe("Zero-indexed raw byte offset. When present, byte mode is used."),
-        maxBytes: z.number().int().min(4).max(32 * 1024).optional()
-          .describe("Maximum UTF-8 bytes in byte mode. Defaults to and cannot exceed 32768; minimum 4."),
+        maxBytes: z.number().int().min(4).max(MAX_RETRIEVAL_BYTES)
+          .default(DEFAULT_RETRIEVAL_BYTES)
+          .describe(`Maximum UTF-8 bytes in either mode. Default ${DEFAULT_RETRIEVAL_BYTES}; hard maximum ${MAX_RETRIEVAL_BYTES}; minimum 4. Excessive requests are rejected.`),
       },
       outputSchema: resultOutputSchema({
         outputId: z.string(),
@@ -937,23 +950,26 @@ function createMcpServer(
         returnedBytes: z.number().int().nonnegative(),
         nextLine: z.number().int().positive().optional(),
         nextByte: z.number().int().nonnegative().optional(),
+        reachedEnd: z.boolean(),
+        limited: z.boolean(),
         complete: z.boolean(),
-        originalBytes: z.number().int().nonnegative(),
-        originalLines: z.number().int().nonnegative(),
-        sha256: z.string(),
-        completeOutputStored: z.boolean(),
+        outputStoredCompletely: z.boolean(),
+        outputBytes: z.number().int().nonnegative(),
+        outputLines: z.number().int().nonnegative(),
+        outputSha256: z.string(),
+        retrievalAvailable: z.boolean(),
         expiresAt: z.string(),
       }),
       _meta: {},
-      annotations: { readOnlyHint: true },
+      annotations: RETRIEVAL_TOOL_ANNOTATIONS,
     },
     async ({
       workspaceId,
       outputId,
       startLine = 1,
-      maxLines = 100,
+      maxLines = DEFAULT_RETRIEVAL_LINES,
       startByte,
-      maxBytes,
+      maxBytes = DEFAULT_RETRIEVAL_BYTES,
     }) => {
       workspaces.getWorkspace(workspaceId);
       if (startByte !== undefined) {
@@ -974,11 +990,14 @@ function createMcpServer(
             endByte: range.endByte,
             returnedBytes: range.returnedBytes,
             nextByte: range.nextByte,
+            reachedEnd: range.reachedEnd,
+            limited: range.limited,
             complete: range.complete,
-            originalBytes: range.record.bytes,
-            originalLines: range.record.lines,
-            sha256: range.record.sha256,
-            completeOutputStored: range.record.storedComplete,
+            outputStoredCompletely: range.record.storedComplete,
+            outputBytes: range.record.bytes,
+            outputLines: range.record.lines,
+            outputSha256: range.record.sha256,
+            retrievalAvailable: range.record.storedBytes > 0,
             expiresAt: range.record.expiresAt,
           },
         };
@@ -988,6 +1007,7 @@ function createMcpServer(
         workspaceId,
         startLine,
         maxLines,
+        maxBytes,
       );
       const result = range.text || "(no output in requested line range)";
       return {
@@ -1001,11 +1021,14 @@ function createMcpServer(
           returnedLines: range.returnedLines,
           returnedBytes: range.returnedBytes,
           nextLine: range.nextLine,
+          reachedEnd: range.reachedEnd,
+          limited: range.limited,
           complete: range.complete,
-          originalBytes: range.record.bytes,
-          originalLines: range.record.lines,
-          sha256: range.record.sha256,
-          completeOutputStored: range.record.storedComplete,
+          outputStoredCompletely: range.record.storedComplete,
+          outputBytes: range.record.bytes,
+          outputLines: range.record.lines,
+          outputSha256: range.record.sha256,
+          retrievalAvailable: range.record.storedBytes > 0,
           expiresAt: range.record.expiresAt,
         },
       };
@@ -1018,13 +1041,17 @@ function createMcpServer(
     {
       title: "Search stored command output",
       description:
-        "Search preserved Bash output for an exact string. The query, match count, returned lines, and returned bytes are bounded; regular expressions and filesystem paths are not accepted.",
+        "Search stored Bash output for a bounded set of exact, case-sensitive line matches. Prefer complete-output metadata and this tool before reading chunks. Do not use searches or repeated read_output calls to reconstruct an entire stored output; request only evidence needed for the current task. Use first/final reads for boundary markers and SHA-256, line count, and byte count for completeness. Large output remains outside immediate model context by design. The opaque outputId is not a filesystem path, is workspace-bound, and expires. A returned match set is not necessarily the complete output. Defaults are 20 matches and 8 KiB; explicit requests above 50 matches or 32 KiB are rejected.",
       inputSchema: {
         workspaceId: z.string().describe("Workspace identifier that produced the output."),
         outputId: z.string().describe("Opaque output identifier returned by Bash."),
         query: z.string().min(1).max(256).describe("Exact case-sensitive string to find."),
-        maxMatches: z.number().int().positive().max(MAX_SEARCH_MATCHES).optional()
-          .describe(`Maximum matches to return. Defaults to 20; maximum ${MAX_SEARCH_MATCHES}.`),
+        maxMatches: z.number().int().positive().max(MAX_SEARCH_MATCHES)
+          .default(DEFAULT_SEARCH_MATCHES)
+          .describe(`Maximum matches to return. Default ${DEFAULT_SEARCH_MATCHES}; hard maximum ${MAX_SEARCH_MATCHES}. Excessive requests are rejected.`),
+        maxBytes: z.number().int().positive().max(MAX_RETRIEVAL_BYTES)
+          .default(DEFAULT_SEARCH_BYTES)
+          .describe(`Maximum UTF-8 bytes to return. Default ${DEFAULT_SEARCH_BYTES}; hard maximum ${MAX_RETRIEVAL_BYTES}. Excessive requests are rejected.`),
       },
       outputSchema: resultOutputSchema({
         outputId: z.string(),
@@ -1032,22 +1059,30 @@ function createMcpServer(
         matchCount: z.number().int().nonnegative(),
         returnedBytes: z.number().int().nonnegative(),
         limited: z.boolean(),
-        originalBytes: z.number().int().nonnegative(),
-        originalLines: z.number().int().nonnegative(),
-        sha256: z.string(),
-        completeOutputStored: z.boolean(),
+        outputStoredCompletely: z.boolean(),
+        outputBytes: z.number().int().nonnegative(),
+        outputLines: z.number().int().nonnegative(),
+        outputSha256: z.string(),
+        retrievalAvailable: z.boolean(),
         expiresAt: z.string(),
       }),
       _meta: {},
-      annotations: { readOnlyHint: true },
+      annotations: RETRIEVAL_TOOL_ANNOTATIONS,
     },
-    async ({ workspaceId, outputId, query, maxMatches = 20 }) => {
+    async ({
+      workspaceId,
+      outputId,
+      query,
+      maxMatches = DEFAULT_SEARCH_MATCHES,
+      maxBytes = DEFAULT_SEARCH_BYTES,
+    }) => {
       workspaces.getWorkspace(workspaceId);
       const search = outputStore.search(
         outputId,
         workspaceId,
         query,
         maxMatches,
+        maxBytes,
       );
       const result = search.matches.length === 0
         ? "(no matches)"
@@ -1061,10 +1096,11 @@ function createMcpServer(
           matchCount: search.matches.length,
           returnedBytes: search.returnedBytes,
           limited: search.limited,
-          originalBytes: search.record.bytes,
-          originalLines: search.record.lines,
-          sha256: search.record.sha256,
-          completeOutputStored: search.record.storedComplete,
+          outputStoredCompletely: search.record.storedComplete,
+          outputBytes: search.record.bytes,
+          outputLines: search.record.lines,
+          outputSha256: search.record.sha256,
+          retrievalAvailable: search.record.storedBytes > 0,
           expiresAt: search.record.expiresAt,
         },
       };
@@ -1709,16 +1745,21 @@ function createMcpServer(
       },
       outputSchema: resultOutputSchema({
         outputId: z.string().optional(),
-        status: z.enum(["complete"]).optional(),
+        outputStoredCompletely: z.boolean().optional(),
+        outputBytes: z.number().int().nonnegative().optional(),
+        outputLines: z.number().int().nonnegative().optional(),
+        outputSha256: z.string().optional(),
         termination: z.enum(["success", "error"]).optional(),
-        originalBytes: z.number().int().nonnegative().optional(),
-        originalLines: z.number().int().nonnegative().optional(),
-        sha256: z.string().optional(),
         previewBytes: z.number().int().nonnegative().optional(),
-        previewDescription: z.string().optional(),
+        previewLines: z.number().int().nonnegative().optional(),
+        previewRanges: z.array(z.object({
+          kind: z.enum(["full", "head", "tail"]),
+          startByte: z.number().int().nonnegative(),
+          endByte: z.number().int().nonnegative(),
+        })).optional(),
+        stdoutStderrMerged: z.boolean().optional(),
         expiresAt: z.string().optional(),
-        streamsMerged: z.boolean().optional(),
-        completeOutputStored: z.boolean().optional(),
+        retrievalAvailable: z.boolean().optional(),
       }),
       ...toolWidgetDescriptorMeta(config, "shell"),
       annotations: SHELL_TOOL_ANNOTATIONS,

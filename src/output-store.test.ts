@@ -3,6 +3,7 @@ import { randomBytes } from "node:crypto";
 import {
   chmodSync,
   existsSync,
+  linkSync,
   lstatSync,
   mkdtempSync,
   readFileSync,
@@ -12,9 +13,17 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { captureBashOutput } from "./bounded-output.js";
 import {
+  DEFAULT_OUTPUT_PREVIEW_BYTES,
+  DEFAULT_OUTPUT_PREVIEW_LINES,
+  DEFAULT_RETRIEVAL_BYTES,
+  DEFAULT_RETRIEVAL_LINES,
+  DEFAULT_SEARCH_BYTES,
+  DEFAULT_SEARCH_MATCHES,
   MAX_RETRIEVAL_BYTES,
   MAX_RETRIEVAL_LINES,
+  MAX_SEARCH_MATCHES,
   OutputStore,
 } from "./output-store.js";
 
@@ -52,6 +61,14 @@ assert.deepEqual(
   store.readLines(record.outputId, "ws_a", 3, 1).text,
   "END",
 );
+const whole = store.readLines(record.outputId, "ws_a");
+assert.equal(whole.complete, true);
+assert.equal(whole.reachedEnd, true);
+assert.equal(whole.limited, false);
+const finalOnly = store.readLines(record.outputId, "ws_a", 3, 1);
+assert.equal(finalOnly.complete, false);
+assert.equal(finalOnly.reachedEnd, true);
+assert.equal(finalOnly.limited, true);
 const found = store.search(record.outputId, "ws_a", "middle");
 assert.deepEqual(found.matches, [{ line: 2, text: "middle" }]);
 assert.throws(
@@ -75,6 +92,17 @@ assert.throws(
   /regular file/,
 );
 
+const hardLinkedSource = piFixture("hard linked");
+const hardLink = join(
+  tmpdir(),
+  `pi-bash-${randomBytes(8).toString("hex")}.log`,
+);
+linkSync(hardLinkedSource, hardLink);
+assert.throws(
+  () => store.importPiBashOutput("ws_a", hardLinkedSource),
+  /permissions are not private/,
+);
+
 const permissive = piFixture("visible");
 chmodSync(permissive, 0o644);
 assert.throws(
@@ -94,14 +122,106 @@ const manyLines = piFixture(
   Array.from({ length: 5_000 }, (_, index) => `LINE_${index + 1}`).join("\n"),
 );
 const many = store.importPiBashOutput("ws_a", manyLines);
-const range = store.readLines(many.outputId, "ws_a", 1, 1_000);
-assert.ok(range.returnedLines <= MAX_RETRIEVAL_LINES);
-assert.ok(range.returnedBytes <= MAX_RETRIEVAL_BYTES);
+const preview = store.preview(many);
+assert.ok(preview.bytes <= DEFAULT_OUTPUT_PREVIEW_BYTES);
+assert.deepEqual(preview.ranges.map((range) => range.kind), ["head", "tail"]);
+assert.ok(preview.text.includes("DevSpace bounded preview"));
+
+const lineDense = store.importPiBashOutput(
+  "ws_a",
+  piFixture("\n".repeat(5_000)),
+);
+const lineDensePreview = store.preview(lineDense);
+assert.ok(lineDensePreview.bytes <= DEFAULT_OUTPUT_PREVIEW_BYTES);
+assert.ok(lineDensePreview.lines <= DEFAULT_OUTPUT_PREVIEW_LINES + 2);
+assert.ok(lineDensePreview.bytes < lineDense.bytes);
+assert.deepEqual(
+  lineDensePreview.ranges.map((range) => range.kind),
+  ["head", "tail"],
+);
+
+const range = store.readLines(many.outputId, "ws_a");
+assert.equal(range.returnedLines, DEFAULT_RETRIEVAL_LINES);
+assert.ok(range.returnedBytes <= DEFAULT_RETRIEVAL_BYTES);
 assert.equal(range.complete, false);
-const bytes = store.readBytes(many.outputId, "ws_a", 0, 1_000_000);
-assert.ok(bytes.returnedBytes <= MAX_RETRIEVAL_BYTES);
+assert.equal(range.limited, true);
+const hardRange = store.readLines(
+  many.outputId,
+  "ws_a",
+  1,
+  MAX_RETRIEVAL_LINES,
+  MAX_RETRIEVAL_BYTES,
+);
+assert.equal(hardRange.returnedLines, MAX_RETRIEVAL_LINES);
+assert.ok(hardRange.returnedBytes <= MAX_RETRIEVAL_BYTES);
+assert.throws(
+  () => store.readLines(many.outputId, "ws_a", 1, MAX_RETRIEVAL_LINES + 1),
+  /cannot exceed/,
+);
+assert.throws(
+  () => store.readLines(
+    many.outputId,
+    "ws_a",
+    1,
+    MAX_RETRIEVAL_LINES,
+    MAX_RETRIEVAL_BYTES + 1,
+  ),
+  /cannot exceed/,
+);
+
+const bytes = store.readBytes(many.outputId, "ws_a");
+assert.ok(bytes.returnedBytes <= DEFAULT_RETRIEVAL_BYTES);
 assert.equal(bytes.startByte, 0);
-assert.equal(bytes.nextByte, MAX_RETRIEVAL_BYTES);
+assert.equal(bytes.nextByte, DEFAULT_RETRIEVAL_BYTES);
+const hardBytes = store.readBytes(
+  many.outputId,
+  "ws_a",
+  0,
+  MAX_RETRIEVAL_BYTES,
+);
+assert.equal(hardBytes.returnedBytes, MAX_RETRIEVAL_BYTES);
+assert.throws(
+  () => store.readBytes(
+    many.outputId,
+    "ws_a",
+    0,
+    MAX_RETRIEVAL_BYTES + 1,
+  ),
+  /cannot exceed/,
+);
+
+const defaultSearch = store.search(many.outputId, "ws_a", "LINE_");
+assert.equal(defaultSearch.matches.length, DEFAULT_SEARCH_MATCHES);
+assert.ok(defaultSearch.returnedBytes <= DEFAULT_SEARCH_BYTES);
+assert.equal(defaultSearch.limited, true);
+const hardSearch = store.search(
+  many.outputId,
+  "ws_a",
+  "LINE_",
+  MAX_SEARCH_MATCHES,
+  MAX_RETRIEVAL_BYTES,
+);
+assert.equal(hardSearch.matches.length, MAX_SEARCH_MATCHES);
+assert.ok(hardSearch.returnedBytes <= MAX_RETRIEVAL_BYTES);
+assert.throws(
+  () => store.search(
+    many.outputId,
+    "ws_a",
+    "LINE_",
+    MAX_SEARCH_MATCHES + 1,
+  ),
+  /cannot exceed/,
+);
+assert.throws(
+  () => store.search(
+    many.outputId,
+    "ws_a",
+    "LINE_",
+    MAX_SEARCH_MATCHES,
+    MAX_RETRIEVAL_BYTES + 1,
+  ),
+  /cannot exceed/,
+);
 const unicode = store.importPiBashOutput(
   "ws_a",
   piFixture("🙂🙂END"),
@@ -120,6 +240,44 @@ const capped = quotaStore.importPiBashOutput("ws_a", piFixture("123456789"));
 assert.equal(capped.bytes, 9);
 assert.equal(capped.storedBytes, 5);
 assert.equal(capped.storedComplete, false);
+
+const unavailablePath = join(
+  tmpdir(),
+  `pi-bash-${randomBytes(8).toString("hex")}.log`,
+);
+const unavailable = captureBashOutput(store, "ws_a", {
+  content: [{
+    type: "text",
+    text: `TAIL_ONLY\n\n[Full output: ${unavailablePath}]`,
+  }],
+  details: {
+    fullOutputPath: unavailablePath,
+    truncation: {
+      truncated: true,
+      truncatedBy: "bytes",
+      content: "TAIL_ONLY",
+      totalBytes: 99_999,
+      totalLines: 5_000,
+      outputBytes: 9,
+      outputLines: 1,
+      lastLinePartial: false,
+      firstLineExceedsLimit: false,
+      maxBytes: 51_200,
+      maxLines: 2_000,
+    },
+  },
+});
+assert.equal(unavailable.metadata?.outputStoredCompletely, false);
+assert.equal(unavailable.metadata?.outputBytes, 99_999);
+assert.equal(unavailable.metadata?.outputLines, 5_000);
+assert.equal(unavailable.metadata?.retrievalAvailable, false);
+assert.deepEqual(unavailable.metadata?.previewRanges, []);
+assert.doesNotMatch(
+  unavailable.response.content[0]?.type === "text"
+    ? unavailable.response.content[0].text
+    : "",
+  /pi-bash-/,
+);
 
 let mutableNow = new Date("2026-07-27T00:00:00.000Z");
 const expiringStore = new OutputStore({

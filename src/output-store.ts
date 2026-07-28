@@ -22,6 +22,12 @@ import { basename, dirname, join, resolve } from "node:path";
 export const OUTPUT_RETENTION_MS = 24 * 60 * 60 * 1_000;
 export const MAX_STORED_OUTPUT_BYTES = 100 * 1024 * 1024;
 export const MAX_TOTAL_OUTPUT_BYTES = 500 * 1024 * 1024;
+export const DEFAULT_OUTPUT_PREVIEW_BYTES = 3 * 1024;
+export const DEFAULT_OUTPUT_PREVIEW_LINES = 80;
+export const DEFAULT_RETRIEVAL_BYTES = 8 * 1024;
+export const DEFAULT_RETRIEVAL_LINES = 100;
+export const DEFAULT_SEARCH_MATCHES = 20;
+export const DEFAULT_SEARCH_BYTES = 8 * 1024;
 export const MAX_RETRIEVAL_BYTES = 32 * 1024;
 export const MAX_RETRIEVAL_LINES = 200;
 export const MAX_SEARCH_MATCHES = 50;
@@ -51,6 +57,8 @@ export interface OutputLineRange {
   returnedLines: number;
   returnedBytes: number;
   nextLine?: number;
+  reachedEnd: boolean;
+  limited: boolean;
   complete: boolean;
 }
 
@@ -61,6 +69,8 @@ export interface OutputByteRange {
   endByte: number;
   returnedBytes: number;
   nextByte?: number;
+  reachedEnd: boolean;
+  limited: boolean;
   complete: boolean;
 }
 
@@ -75,6 +85,19 @@ export interface OutputSearchResult {
   matches: OutputSearchMatch[];
   returnedBytes: number;
   limited: boolean;
+}
+
+export interface OutputPreviewRange {
+  kind: "full" | "head" | "tail";
+  startByte: number;
+  endByte: number;
+}
+
+export interface OutputPreview {
+  text: string;
+  bytes: number;
+  lines: number;
+  ranges: OutputPreviewRange[];
 }
 
 interface OutputStoreOptions {
@@ -101,6 +124,34 @@ function utf8SequenceLength(leadByte: number | undefined): number {
   if ((leadByte & 0xf0) === 0xe0) return 3;
   if ((leadByte & 0xf8) === 0xf0) return 4;
   return 1;
+}
+
+function lineCount(value: string): number {
+  if (value.length === 0) return 0;
+  const newlines = value.match(/\n/g)?.length ?? 0;
+  return newlines + (value.endsWith("\n") ? 0 : 1);
+}
+
+function headEndForLines(buffer: Buffer, maximumLines: number): number {
+  let lines = 0;
+  for (let index = 0; index < buffer.length; index += 1) {
+    if (buffer[index] !== 0x0a) continue;
+    lines += 1;
+    if (lines >= maximumLines) return index + 1;
+  }
+  return buffer.length;
+}
+
+function tailStartForLines(buffer: Buffer, maximumLines: number): number {
+  let lines = 0;
+  let index = buffer.length - 1;
+  if (buffer[index] === 0x0a) index -= 1;
+  for (; index >= 0; index -= 1) {
+    if (buffer[index] !== 0x0a) continue;
+    lines += 1;
+    if (lines >= maximumLines) return index + 1;
+  }
+  return 0;
 }
 
 function privateRegularFile(path: string): Buffer {
@@ -276,7 +327,8 @@ export class OutputStore {
     outputId: string,
     workspaceId: string,
     startLine = 1,
-    requestedLines = 100,
+    requestedLines = DEFAULT_RETRIEVAL_LINES,
+    requestedBytes = DEFAULT_RETRIEVAL_BYTES,
   ): OutputLineRange {
     if (!Number.isInteger(startLine) || startLine < 1) {
       throw new Error("startLine must be a positive integer.");
@@ -284,28 +336,40 @@ export class OutputStore {
     if (!Number.isInteger(requestedLines) || requestedLines < 1) {
       throw new Error("maxLines must be a positive integer.");
     }
+    if (requestedLines > MAX_RETRIEVAL_LINES) {
+      throw new Error(`maxLines cannot exceed ${MAX_RETRIEVAL_LINES}.`);
+    }
+    if (!Number.isInteger(requestedBytes) || requestedBytes < 1) {
+      throw new Error("maxBytes must be a positive integer.");
+    }
+    if (requestedBytes > MAX_RETRIEVAL_BYTES) {
+      throw new Error(`maxBytes cannot exceed ${MAX_RETRIEVAL_BYTES}.`);
+    }
     const record = this.get(outputId, workspaceId);
-    const maxLines = Math.min(requestedLines, MAX_RETRIEVAL_LINES);
     const lines = this.storedText(record).split("\n");
     if (lines.at(-1) === "") lines.pop();
     const selected: string[] = [];
     let returnedBytes = 0;
     for (
       let index = startLine - 1;
-      index < lines.length && selected.length < maxLines;
+      index < lines.length && selected.length < requestedLines;
       index += 1
     ) {
       const line = lines[index] ?? "";
       const candidateBytes = Buffer.byteLength(line, "utf8") +
         (selected.length > 0 ? 1 : 0);
-      if (returnedBytes + candidateBytes > MAX_RETRIEVAL_BYTES) break;
+      if (returnedBytes + candidateBytes > requestedBytes) break;
       selected.push(line);
       returnedBytes += candidateBytes;
     }
     const endLine = selected.length === 0
       ? Math.min(startLine - 1, lines.length)
       : startLine + selected.length - 1;
-    const complete = endLine >= lines.length;
+    const reachedEnd = endLine >= lines.length;
+    const complete =
+      record.storedComplete &&
+      startLine === 1 &&
+      reachedEnd;
     return {
       record,
       text: selected.join("\n"),
@@ -313,7 +377,9 @@ export class OutputStore {
       endLine,
       returnedLines: selected.length,
       returnedBytes,
-      nextLine: complete ? undefined : endLine + 1,
+      nextLine: reachedEnd ? undefined : endLine + 1,
+      reachedEnd,
+      limited: !complete,
       complete,
     };
   }
@@ -322,13 +388,16 @@ export class OutputStore {
     outputId: string,
     workspaceId: string,
     startByte = 0,
-    requestedBytes = MAX_RETRIEVAL_BYTES,
+    requestedBytes = DEFAULT_RETRIEVAL_BYTES,
   ): OutputByteRange {
     if (!Number.isInteger(startByte) || startByte < 0) {
       throw new Error("startByte must be a non-negative integer.");
     }
     if (!Number.isInteger(requestedBytes) || requestedBytes < 1) {
       throw new Error("maxBytes must be a positive integer.");
+    }
+    if (requestedBytes > MAX_RETRIEVAL_BYTES) {
+      throw new Error(`maxBytes cannot exceed ${MAX_RETRIEVAL_BYTES}.`);
     }
     const record = this.get(outputId, workspaceId);
     const stored = privateRegularFile(this.logPath(record.outputId));
@@ -341,7 +410,7 @@ export class OutputStore {
     }
     let endByte = Math.min(
       stored.length,
-      actualStart + Math.min(requestedBytes, MAX_RETRIEVAL_BYTES),
+      actualStart + requestedBytes,
     );
     while (endByte > actualStart && isUtf8Continuation(stored[endByte])) {
       endByte -= 1;
@@ -353,14 +422,20 @@ export class OutputStore {
       );
     }
     const returned = stored.subarray(actualStart, endByte);
-    const complete = endByte >= stored.length;
+    const reachedEnd = endByte >= stored.length;
+    const complete =
+      record.storedComplete &&
+      actualStart === 0 &&
+      reachedEnd;
     return {
       record,
       text: returned.toString("utf8"),
       startByte: actualStart,
       endByte,
       returnedBytes: returned.length,
-      nextByte: complete ? undefined : endByte,
+      nextByte: reachedEnd ? undefined : endByte,
+      reachedEnd,
+      limited: !complete,
       complete,
     };
   }
@@ -369,7 +444,8 @@ export class OutputStore {
     outputId: string,
     workspaceId: string,
     query: string,
-    requestedMatches = 20,
+    requestedMatches = DEFAULT_SEARCH_MATCHES,
+    requestedBytes = DEFAULT_SEARCH_BYTES,
   ): OutputSearchResult {
     if (query.length < 1 || query.length > 256) {
       throw new Error("query must contain between 1 and 256 characters.");
@@ -377,13 +453,21 @@ export class OutputStore {
     if (!Number.isInteger(requestedMatches) || requestedMatches < 1) {
       throw new Error("maxMatches must be a positive integer.");
     }
+    if (requestedMatches > MAX_SEARCH_MATCHES) {
+      throw new Error(`maxMatches cannot exceed ${MAX_SEARCH_MATCHES}.`);
+    }
+    if (!Number.isInteger(requestedBytes) || requestedBytes < 1) {
+      throw new Error("maxBytes must be a positive integer.");
+    }
+    if (requestedBytes > MAX_RETRIEVAL_BYTES) {
+      throw new Error(`maxBytes cannot exceed ${MAX_RETRIEVAL_BYTES}.`);
+    }
     const record = this.get(outputId, workspaceId);
-    const maxMatches = Math.min(requestedMatches, MAX_SEARCH_MATCHES);
     const lines = this.storedText(record).split("\n");
     if (lines.at(-1) === "") lines.pop();
     const matches: OutputSearchMatch[] = [];
     let returnedBytes = 0;
-    let limited = false;
+    let limited = !record.storedComplete;
     for (let index = 0; index < lines.length; index += 1) {
       const line = lines[index] ?? "";
       if (!line.includes(query)) continue;
@@ -391,8 +475,8 @@ export class OutputStore {
       const candidateBytes = Buffer.byteLength(rendered, "utf8") +
         (matches.length > 0 ? 1 : 0);
       if (
-        matches.length >= maxMatches ||
-        returnedBytes + candidateBytes > MAX_RETRIEVAL_BYTES
+        matches.length >= requestedMatches ||
+        returnedBytes + candidateBytes > requestedBytes
       ) {
         limited = true;
         break;
@@ -403,21 +487,74 @@ export class OutputStore {
     return { record, query, matches, returnedBytes, limited };
   }
 
-  preview(record: StoredOutputRecord, maxBytes = 8 * 1024): string {
+  preview(
+    record: StoredOutputRecord,
+    maxBytes = DEFAULT_OUTPUT_PREVIEW_BYTES,
+  ): OutputPreview {
+    if (
+      !Number.isInteger(maxBytes) ||
+      maxBytes < 1 ||
+      maxBytes > DEFAULT_OUTPUT_PREVIEW_BYTES
+    ) {
+      throw new Error(
+        `Preview bytes must be between 1 and ${DEFAULT_OUTPUT_PREVIEW_BYTES}.`,
+      );
+    }
     const stored = privateRegularFile(this.logPath(record.outputId));
-    if (stored.length <= maxBytes) return stored.toString("utf8");
+    if (
+      stored.length <= maxBytes &&
+      record.lines <= DEFAULT_OUTPUT_PREVIEW_LINES
+    ) {
+      const text = stored.toString("utf8");
+      return {
+        text,
+        bytes: stored.length,
+        lines: lineCount(text),
+        ranges: [{
+          kind: record.storedComplete ? "full" : "head",
+          startByte: 0,
+          endByte: stored.length,
+        }],
+      };
+    }
     const marker = Buffer.from(
       "\n... DevSpace bounded preview; use read_output or search_output ...\n",
       "utf8",
     );
     const available = Math.max(0, maxBytes - marker.length);
-    const headBytes = Math.ceil(available / 2);
-    const tailBytes = available - headBytes;
-    return Buffer.concat([
-      stored.subarray(0, headBytes),
+    const headBudget = Math.ceil(available / 2);
+    const tailBudget = available - headBudget;
+    const linesPerSide = Math.floor(DEFAULT_OUTPUT_PREVIEW_LINES / 2);
+    let headEnd = Math.min(
+      headBudget,
+      headEndForLines(stored, linesPerSide),
+    );
+    while (headEnd > 0 && isUtf8Continuation(stored[headEnd])) headEnd -= 1;
+    let tailStart = Math.max(
+      stored.length - tailBudget,
+      tailStartForLines(stored, linesPerSide),
+    );
+    while (
+      tailStart < stored.length &&
+      isUtf8Continuation(stored[tailStart])
+    ) {
+      tailStart += 1;
+    }
+    const rendered = Buffer.concat([
+      stored.subarray(0, headEnd),
       marker,
-      stored.subarray(stored.length - tailBytes),
-    ]).toString("utf8");
+      stored.subarray(tailStart),
+    ]);
+    const text = rendered.toString("utf8");
+    return {
+      text,
+      bytes: rendered.length,
+      lines: lineCount(text),
+      ranges: [
+        { kind: "head", startByte: 0, endByte: headEnd },
+        { kind: "tail", startByte: tailStart, endByte: stored.length },
+      ],
+    };
   }
 
   cleanupExpired(): void {
