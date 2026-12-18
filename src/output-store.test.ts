@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import {
@@ -337,3 +338,33 @@ const captured = capture.snapshot()!;
 new OutputStore({ root: recoveryRoot, now: () => recoveryClock });
 assert.equal(recovered.get(captured.outputId, "ws_a").storedComplete, true);
 capture.finish();
+
+
+// Two handles in one process share a single quota; another process cannot acquire it.
+const sharedRoot = mkdtempSync(join(tmpdir(), "devspace-shared-quota-"));
+const first = new OutputStore({ root: sharedRoot, maxTotalBytes: 10 });
+const second = new OutputStore({ root: sharedRoot, maxTotalBytes: 10 });
+const a = first.createProcessCapture("ws_a");
+const b = second.createProcessCapture("ws_b");
+a.append("12345678");
+b.append("abcdef");
+assert.equal(a.snapshot()!.storedBytes, 8);
+assert.equal(b.snapshot()!.storedBytes, 2);
+assert.throws(() => new OutputStore({ root: sharedRoot, maxTotalBytes: 11 }), /different quota/);
+const probe = spawnSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e",
+  'import { OutputStore } from "./src/output-store.ts"; new OutputStore({root: process.argv[1]});',
+  sharedRoot], { encoding: "utf8" });
+assert.notEqual(probe.status, 0);
+assert.match(probe.stderr, /already owned or cannot be locked/);
+a.finish();
+b.finish();
+const restartRoot = mkdtempSync(join(tmpdir(), "devspace-restart-quota-"));
+const child = spawnSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e",
+  'import { OutputStore } from "./src/output-store.ts"; const s = new OutputStore({root: process.argv[1], maxTotalBytes: 10}); const c = s.createProcessCapture("ws_a"); c.append("12345678"); process.exit(0);',
+  restartRoot], { encoding: "utf8" });
+assert.equal(child.status, 0, child.stderr);
+const restarted = new OutputStore({ root: restartRoot, maxTotalBytes: 10 });
+const after = restarted.createProcessCapture("ws_a");
+after.append("abcdef");
+assert.equal(after.snapshot()!.storedBytes, 2);
+after.finish();

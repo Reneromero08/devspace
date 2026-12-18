@@ -1,3 +1,4 @@
+import { openSqlite, type SqliteDatabase } from "./db/sqlite.js";
 import { createHash, randomBytes } from "node:crypto";
 import {
   chmodSync,
@@ -199,9 +200,20 @@ function writeAll(descriptor: number, buffer: Buffer): void {
   }
 }
 
+// SQLite holds an OS-backed writer lock until process exit, including crashes.
+ // Keep one shared accounting state per canonical directory within this process.
+interface OutputDirectoryOwner {
+  lock: SqliteDatabase;
+  bytes: number;
+  maxTotalBytes: number;
+}
+const directoryOwners = new Map<string, OutputDirectoryOwner>();
+
 export class OutputStore {
   readonly root: string;
-  private accountedBytes = 0;
+  private readonly owner: OutputDirectoryOwner;
+  private get accountedBytes(): number { return this.owner.bytes; }
+  private set accountedBytes(value: number) { this.owner.bytes = value; }
   private readonly activeCaptures = new Map<string, () => StoredOutputRecord>();
   private readonly clock: () => Date;
   private readonly retentionMs: number;
@@ -220,9 +232,34 @@ export class OutputStore {
       throw new Error("Output store root must be a real directory.");
     }
     chmodSync(this.root, 0o700);
-    this.reconcileAbandonedFiles();
-    this.cleanupExpired();
-    this.accountedBytes = this.currentStoredBytes();
+    const canonical = realpathSync(this.root);
+    const existing = directoryOwners.get(canonical);
+    if (existing) {
+      if (existing.maxTotalBytes !== this.maxTotalBytes) {
+        throw new Error("Output directory already has a different quota.");
+      }
+      this.owner = existing;
+      return;
+    }
+    const lockPath = join(canonical, ".output-ownership.sqlite");
+    const lock = openSqlite(lockPath);
+    try {
+      chmodSync(lockPath, 0o600);
+      lock.exec("PRAGMA busy_timeout = 0; BEGIN IMMEDIATE;");
+    } catch (error) {
+      lock.close();
+      throw new Error("Output directory is already owned or cannot be locked.", { cause: error });
+    }
+    this.owner = { lock, bytes: 0, maxTotalBytes: this.maxTotalBytes };
+    try {
+      this.reconcileAbandonedFiles();
+      this.cleanupExpired();
+      this.accountedBytes = this.currentStoredBytes();
+      directoryOwners.set(canonical, this.owner);
+    } catch (error) {
+      lock.close();
+      throw error;
+    }
   }
 
   /** Capture merged process output incrementally, before any preview truncation. */
@@ -273,6 +310,9 @@ export class OutputStore {
             writeAll(descriptor, retained);
             storedBytes += retained.length;
             this.accountedBytes += retained.length;
+          } catch (error) {
+            this.accountedBytes = this.currentStoredBytes();
+            throw error;
           } finally {
             closeSync(descriptor);
           }
