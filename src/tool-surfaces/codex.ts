@@ -95,7 +95,7 @@ function processToolResponse(snapshot: ProcessSnapshot) {
     retrieval_available: stored.record.storedBytes > 0,
   } : snapshot.captureFailed ? { output_stored_completely: false, retrieval_available: false } : {};
   const result = processResult(snapshot) + (stored
-    ? `\nOutput ID: ${stored.record.outputId} (cumulative output; ${stored.record.bytes} bytes, ${stored.record.lines} lines; SHA-256: ${stored.record.sha256}; complete: ${stored.record.storedComplete}). Use targeted read_output or search_output.`
+    ? `\nOutput ID: ${stored.record.outputId} (cumulative stored output; ${stored.record.bytes} bytes, ${stored.record.lines} lines; SHA-256: ${stored.record.sha256}; complete: ${stored.record.storedComplete}). Use targeted read_output or search_output.`
     : snapshot.captureFailed ? "\nComplete output capture failed; retrieval unavailable." : "");
   const content = [textBlock(result)];
 
@@ -187,7 +187,7 @@ function registerCodexProcessTools(context: ToolRegistrationContext): void {
     {
       title: "Execute command",
       description:
-        "Run a shell command in a workspace with the user's local permissions. Returns the result when it exits during the yield window, otherwise returns a session_id for write_stdin. Output metadata and preview describe cumulative command output.",
+        "Run a shell command in a workspace with the user's local permissions. Returns the result when it exits during the yield window, otherwise returns a session_id for write_stdin. Output metadata describes cumulative command output; preview contains only output since the previous poll.",
       inputSchema: {
         workspace_id: z.string().describe(workspaceIdDescription),
         cmd: z.string().min(1).describe("Shell command to execute."),
@@ -232,7 +232,7 @@ function registerCodexProcessTools(context: ToolRegistrationContext): void {
           .positive()
           .max(100_000)
           .optional()
-          .describe("Approximate output token budget. Defaults to 10000."),
+          .describe("Preview byte budget is four times this value, capped at 3072 bytes and approximately 80 lines. Status and retrieval metadata are additional. Defaults to 10000."),
       },
       outputSchema: processOutputSchema(),
       annotations: SHELL_TOOL_ANNOTATIONS,
@@ -295,7 +295,7 @@ function registerCodexProcessTools(context: ToolRegistrationContext): void {
     {
       title: "Write to process",
       description:
-        "Poll or write characters to a process returned by exec_command. Omit chars or pass an empty string to poll. Pass \\u0003 to send Ctrl-C. Output metadata and preview describe cumulative command output.",
+        "Poll or write characters to a process returned by exec_command. Omit chars or pass an empty string to poll. Pass \\u0003 to send Ctrl-C. Output metadata describes cumulative command output; preview contains only output since the previous poll.",
       inputSchema: {
         workspace_id: z
           .string()
@@ -338,7 +338,7 @@ function registerCodexProcessTools(context: ToolRegistrationContext): void {
           .positive()
           .max(100_000)
           .optional()
-          .describe("Approximate output token budget. Defaults to 10000."),
+          .describe("Preview byte budget is four times this value, capped at 3072 bytes and approximately 80 lines. Status and retrieval metadata are additional. Defaults to 10000."),
       },
       outputSchema: processOutputSchema(),
       annotations: SHELL_TOOL_ANNOTATIONS,

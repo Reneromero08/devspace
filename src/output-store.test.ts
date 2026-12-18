@@ -294,3 +294,21 @@ assert.equal(
   lstatSync(expiringStore.root).isDirectory(),
   true,
 );
+
+
+const lazy = store.createProcessCapture("ws_a");
+assert.equal(lazy.snapshot(), undefined);
+lazy.append("A".repeat(12000) + " NEEDLE " + "B".repeat(12000) + "\n");
+const long = lazy.snapshot()!;
+const hit = store.search(long.outputId, "ws_a", "NEEDLE");
+assert.equal(hit.matches.length, 1);
+assert.match(hit.matches[0]!.text, /^NEEDLE/);
+assert.equal(hit.matches[0]!.shortened, true);
+const blocked = store.readLines(long.outputId, "ws_a", 1, 1, 100);
+assert.equal(blocked.lineExceedsBudget, true);
+assert.equal(blocked.nextLine, undefined);
+assert.equal(blocked.nextByte, 0);
+assert.equal(store.readLines(long.outputId, "ws_a", 999).startLine, 2);
+assert.equal(store.readBytes(long.outputId, "ws_a", 999999).startByte, long.bytes);
+assert.ok(store.preview(long, 4).bytes <= 4);
+lazy.finish();

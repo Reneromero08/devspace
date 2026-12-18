@@ -77,6 +77,7 @@ interface ProcessSession {
   columns: number;
   rows: number;
   buffer: HeadTailBuffer;
+  previewOffset: number;
   capture?: ReturnType<OutputStore["createProcessCapture"]>;
   captureFailed?: boolean;
   running: boolean;
@@ -434,6 +435,7 @@ export class ProcessSessionManager {
       columns: terminalSize(input.columns, DEFAULT_COLUMNS),
       rows: terminalSize(input.rows, DEFAULT_ROWS),
       buffer: new HeadTailBuffer(this.maxBufferCharacters),
+      previewOffset: 0,
       capture: this.outputStore?.createProcessCapture(input.workspaceId),
       running: true,
       exitPromise,
@@ -529,18 +531,19 @@ export class ProcessSessionManager {
 
   private consume(session: ProcessSession, maxOutputTokens?: number): ProcessSnapshot {
     const limit = boundedInteger(maxOutputTokens, DEFAULT_MAX_OUTPUT_TOKENS, 100_000);
-    const maxCharacters = Math.max(256, limit * 4);
+    const maxCharacters = Math.max(1, limit * 4);
     const buffered = session.buffer.drain(maxCharacters);
 
     const record = session.capture?.snapshot();
-    const preview = record && this.outputStore?.preview(record, Math.min(maxCharacters, DEFAULT_OUTPUT_PREVIEW_BYTES));
+    const preview = record && this.outputStore?.preview(record, Math.min(maxCharacters, DEFAULT_OUTPUT_PREVIEW_BYTES), session.previewOffset);
+    if (record) session.previewOffset = record.storedBytes;
     const storedOutput = record && preview ? { record, preview } : undefined;
     return {
       storedOutput,
       captureFailed: session.captureFailed,
       sessionId: session.running ? session.id : undefined,
       output: preview?.text ?? buffered.output,
-      outputTruncated: record && preview ? !record.storedComplete || preview.ranges.some(range => range.kind !== "full") : buffered.truncated,
+      outputTruncated: record && preview ? !record.storedComplete || preview.ranges.length === 0 || preview.ranges.some(range => range.kind !== "full") : buffered.truncated,
       running: session.running,
       exitCode: session.exitCode,
       signal: session.signal,

@@ -57,6 +57,8 @@ export interface OutputLineRange {
   returnedLines: number;
   returnedBytes: number;
   nextLine?: number;
+  nextByte?: number;
+  lineExceedsBudget?: boolean;
   reachedEnd: boolean;
   limited: boolean;
   complete: boolean;
@@ -77,6 +79,8 @@ export interface OutputByteRange {
 export interface OutputSearchMatch {
   line: number;
   text: string;
+  matchByte?: number;
+  shortened?: boolean;
 }
 
 export interface OutputSearchResult {
@@ -223,7 +227,7 @@ export class OutputStore {
     this.cleanupExpired();
     const outputId = `out_${randomBytes(24).toString("base64url")}`;
     const path = this.logPath(outputId);
-    writePrivateFile(path, "");
+    let allocated = false;
     const hash = createHash("sha256");
     const createdAt = this.clock().toISOString();
     let bytes = 0;
@@ -242,12 +246,16 @@ export class OutputStore {
       this.writeRecord(record);
       return record;
     };
-    snapshot();
-    this.activeCaptures.add(outputId);
+
     return {
       finish: () => { this.activeCaptures.delete(outputId); },
       append: (output: string) => {
         if (!output) return;
+        if (!allocated) {
+          writePrivateFile(path, "");
+          allocated = true;
+          this.activeCaptures.add(outputId);
+        }
         const chunk = Buffer.from(output, "utf8");
         const capacity = storedBytes === bytes ? Math.max(0, Math.min(
           this.maxStoredBytes - storedBytes,
@@ -269,7 +277,7 @@ export class OutputStore {
         lastByte = chunk.at(-1);
         snapshot();
       },
-      snapshot,
+      snapshot: () => allocated ? snapshot() : undefined,
     };
   }
 
@@ -404,6 +412,7 @@ export class OutputStore {
     const record = this.get(outputId, workspaceId);
     const lines = this.storedText(record).split("\n");
     if (lines.at(-1) === "") lines.pop();
+    startLine = Math.min(startLine, lines.length + 1);
     const selected: string[] = [];
     let returnedBytes = 0;
     for (
@@ -418,6 +427,8 @@ export class OutputStore {
       selected.push(line);
       returnedBytes += candidateBytes;
     }
+    const blocked = selected.length === 0 && startLine <= lines.length;
+    const nextByte = blocked ? Buffer.byteLength(lines.slice(0, startLine - 1).join("\n"), "utf8") + (startLine > 1 ? 1 : 0) : undefined;
     const endLine = selected.length === 0
       ? Math.min(startLine - 1, lines.length)
       : startLine + selected.length - 1;
@@ -433,7 +444,9 @@ export class OutputStore {
       endLine,
       returnedLines: selected.length,
       returnedBytes,
-      nextLine: reachedEnd ? undefined : endLine + 1,
+      nextLine: reachedEnd || blocked ? undefined : endLine + 1,
+      nextByte,
+      lineExceedsBudget: blocked,
       reachedEnd,
       limited: !complete,
       complete,
@@ -527,7 +540,21 @@ export class OutputStore {
     for (let index = 0; index < lines.length; index += 1) {
       const line = lines[index] ?? "";
       if (!line.includes(query)) continue;
-      const rendered = `${index + 1}:${line}`;
+      const prefix = `${index + 1}:`;
+      const remaining = requestedBytes - returnedBytes - (matches.length > 0 ? 1 : 0) - Buffer.byteLength(prefix);
+      const matchIndex = line.indexOf(query);
+      const matchByte = Buffer.byteLength(line.slice(0, matchIndex));
+      let excerpt = line;
+      const shortened = Buffer.byteLength(line) > remaining;
+      if (shortened) {
+        limited = true;
+        const bytes = Buffer.from(line);
+        let end = Math.min(bytes.length, matchByte + Math.max(0, remaining));
+        while (end > matchByte && isUtf8Continuation(bytes[end])) end--;
+        excerpt = bytes.subarray(matchByte, end).toString("utf8");
+        if (!excerpt) break;
+      }
+      const rendered = prefix + excerpt;
       const candidateBytes = Buffer.byteLength(rendered, "utf8") +
         (matches.length > 0 ? 1 : 0);
       if (
@@ -537,7 +564,7 @@ export class OutputStore {
         limited = true;
         break;
       }
-      matches.push({ line: index + 1, text: line });
+      matches.push({ line: index + 1, text: excerpt, ...(shortened ? { matchByte, shortened } : {}) });
       returnedBytes += candidateBytes;
     }
     return { record, query, matches, returnedBytes, limited };
@@ -546,6 +573,7 @@ export class OutputStore {
   preview(
     record: StoredOutputRecord,
     maxBytes = DEFAULT_OUTPUT_PREVIEW_BYTES,
+    startByte = 0,
   ): OutputPreview {
     if (
       !Number.isInteger(maxBytes) ||
@@ -556,10 +584,10 @@ export class OutputStore {
         `Preview bytes must be between 1 and ${DEFAULT_OUTPUT_PREVIEW_BYTES}.`,
       );
     }
-    const stored = privateRegularFile(this.logPath(record.outputId));
+    const stored = privateRegularFile(this.logPath(record.outputId)).subarray(startByte);
     if (
       stored.length <= maxBytes &&
-      record.lines <= DEFAULT_OUTPUT_PREVIEW_LINES
+      lineCount(stored.toString("utf8")) <= DEFAULT_OUTPUT_PREVIEW_LINES
     ) {
       const text = stored.toString("utf8");
       return {
@@ -568,8 +596,8 @@ export class OutputStore {
         lines: lineCount(text),
         ranges: [{
           kind: record.storedComplete ? "full" : "head",
-          startByte: 0,
-          endByte: stored.length,
+          startByte,
+          endByte: startByte + stored.length,
         }],
       };
     }
@@ -577,6 +605,7 @@ export class OutputStore {
       "\n... DevSpace bounded preview; use read_output or search_output ...\n",
       "utf8",
     );
+    if (maxBytes < marker.length) return { text: "", bytes: 0, lines: 0, ranges: [] };
     const available = Math.max(0, maxBytes - marker.length);
     const headBudget = Math.ceil(available / 2);
     const tailBudget = available - headBudget;
@@ -615,8 +644,8 @@ export class OutputStore {
       bytes: rendered.length,
       lines: lineCount(text),
       ranges: [
-        { kind: "head", startByte: 0, endByte: headEnd },
-        { kind: "tail", startByte: tailStart, endByte: stored.length },
+        { kind: "head", startByte, endByte: startByte + headEnd },
+        { kind: "tail", startByte: startByte + tailStart, endByte: startByte + stored.length },
       ],
     };
   }

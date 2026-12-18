@@ -818,6 +818,7 @@ function registerMcpSurface(
         end_byte: z.number().int().nonnegative().optional(),
         returned_bytes: z.number().int().nonnegative(),
         next_line: z.number().int().positive().optional(),
+        line_exceeds_budget: z.boolean().optional(),
         next_byte: z.number().int().nonnegative().optional(),
         reached_end: z.boolean(),
         limited: z.boolean(),
@@ -878,7 +879,7 @@ function registerMcpSurface(
         max_lines,
         max_bytes,
       );
-      const result = range.text || "(no output in requested line range)";
+      const result = range.lineExceedsBudget ? `Line exceeds byte budget; use start_byte=${range.nextByte}.` : range.text || "(no output in requested line range)";
       return {
         content: [textBlock(result)],
         structuredContent: {
@@ -890,6 +891,8 @@ function registerMcpSurface(
           returned_lines: range.returnedLines,
           returned_bytes: range.returnedBytes,
           next_line: range.nextLine,
+          next_byte: range.nextByte,
+          line_exceeds_budget: range.lineExceedsBudget,
           reached_end: range.reachedEnd,
           limited: range.limited,
           complete: range.complete,
@@ -925,6 +928,7 @@ function registerMcpSurface(
         output_id: z.string(),
         query: z.string(),
         match_count: z.number().int().nonnegative(),
+        matches: z.array(z.object({ line: z.number(), text: z.string(), match_byte: z.number().optional(), shortened: z.boolean().optional() })).optional(),
         returned_bytes: z.number().int().nonnegative(),
         limited: z.boolean(),
         output_stored_completely: z.boolean(),
@@ -962,6 +966,7 @@ function registerMcpSurface(
           output_id,
           query,
           match_count: search.matches.length,
+          matches: search.matches.map(m => ({ line: m.line, text: m.text, match_byte: m.matchByte, shortened: m.shortened })),
           returned_bytes: search.returnedBytes,
           limited: search.limited,
           output_stored_completely: search.record.storedComplete,

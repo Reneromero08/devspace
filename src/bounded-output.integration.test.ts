@@ -374,6 +374,10 @@ try {
     const other = await call("read_output", { workspace_id: "ws_invalid", output_id });
     assert.equal(other.isError, true);
   }
+  const empty = await call("exec_command", { workspace_id, cmd: "true" });
+  assert.equal(empty.structuredContent?.output_id, undefined);
+  const tiny = await call("exec_command", { workspace_id, cmd: "printf 123456789", max_output_tokens: 1 });
+  assert.ok(Number(tiny.structuredContent?.preview_bytes) <= 4);
   // A yield timeout returns a running session, not a command failure.
   const started = await call("exec_command", { workspace_id, cmd: "printf 'FIRST\\n'; sleep 1; printf 'SECOND\\n'; sleep 10", yield_time_ms: 200 });
   const initial = started.structuredContent!;
@@ -384,6 +388,8 @@ try {
   const polled = await call("write_stdin", { workspace_id, session_id, yield_time_ms: 1500 });
   assert.equal(polled.structuredContent?.output_id, output_id);
   assert.equal(polled.structuredContent?.output_lines, 2);
+  assert.match(resultText(polled), /SECOND/);
+  assert.doesNotMatch(resultText(polled), /FIRST/);
   const stopped = await call("write_stdin", { workspace_id, session_id, chars: "\u0003", yield_time_ms: 2000 });
   assert.equal(stopped.structuredContent?.running, false);
   assert.equal(stopped.structuredContent?.output_id, output_id);
