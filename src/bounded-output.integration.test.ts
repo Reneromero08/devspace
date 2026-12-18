@@ -5,7 +5,12 @@ import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { loadConfig } from "./config.js";
-import { createMcpServerForTesting } from "./server.js";
+import { ProcessSessionManager } from "./process-sessions.js";
+import { createReviewCheckpointManager } from "./review-checkpoints.js";
+import { createMcpServer } from "./server.js";
+import { writeTestDevspaceConfig } from "./test-support/config.js";
+import { SqliteWorkspaceStore } from "./workspace-store.js";
+import { WorkspaceRegistry } from "./workspaces.js";
 
 process.umask(0o077);
 
@@ -46,21 +51,31 @@ async function assertInvalidToolInput(
   }
 }
 
+const root = mkdtempSync(join(tmpdir(), "devspace-output-test-"));
 const workspaceRoot = mkdtempSync(join(tmpdir(), "devspace-output-workspace-"));
-const stateDir = mkdtempSync(join(tmpdir(), "devspace-output-state-"));
-const configDir = mkdtempSync(join(tmpdir(), "devspace-output-config-"));
-const config = loadConfig({
-  DEVSPACE_CONFIG_DIR: configDir,
-  DEVSPACE_ALLOWED_ROOTS: workspaceRoot,
-  DEVSPACE_STATE_DIR: stateDir,
-  DEVSPACE_OAUTH_OWNER_TOKEN: "synthetic-test-owner-token",
-  DEVSPACE_TOOL_MODE: "minimal",
-  DEVSPACE_WIDGETS: "off",
-  DEVSPACE_LOG_TOOL_CALLS: "0",
+const stateDir = join(root, "state");
+const configDir = join(root, "config");
+const env = writeTestDevspaceConfig(configDir, {
+  server: { port: 1 },
+  workspaces: { allowedRoots: [workspaceRoot], worktreeRoot: join(root, ".worktrees") },
+  storage: { stateDir },
+  ui: { enabled: false },
+  logging: { toolCalls: false, shellCommands: false },
 });
-const runtime = createMcpServerForTesting(config);
+const config = loadConfig(env);
+const workspaceStore = new SqliteWorkspaceStore(config.stateDir);
+const workspaces = new WorkspaceRegistry(config, workspaceStore);
+const server = createMcpServer(
+  config,
+  "claude",
+  workspaces,
+  createReviewCheckpointManager(),
+  new ProcessSessionManager(),
+  () => [],
+  [],
+);
 const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
-await runtime.server.connect(serverTransport);
+await server.connect(serverTransport);
 const client = new Client({
   name: "bounded-output-integration-test",
   version: "1.0.0",
@@ -83,14 +98,14 @@ try {
   assert.match(readTool.description ?? "", /Do not automatically paginate/);
   assert.match(readTool.description ?? "", /not necessarily the complete output/);
   assert.match(searchTool.description ?? "", /Do not use searches or repeated read_output calls to reconstruct/);
-  assert.equal(readTool.inputSchema.properties?.maxLines?.default, 100);
-  assert.equal(readTool.inputSchema.properties?.maxBytes?.default, 8 * 1024);
-  assert.equal(readTool.inputSchema.properties?.maxLines?.maximum, 200);
-  assert.equal(readTool.inputSchema.properties?.maxBytes?.maximum, 32 * 1024);
-  assert.equal(searchTool.inputSchema.properties?.maxMatches?.default, 20);
-  assert.equal(searchTool.inputSchema.properties?.maxBytes?.default, 8 * 1024);
-  assert.equal(searchTool.inputSchema.properties?.maxMatches?.maximum, 50);
-  assert.equal(searchTool.inputSchema.properties?.maxBytes?.maximum, 32 * 1024);
+  assert.equal(readTool.inputSchema.properties?.max_lines?.default, 100);
+  assert.equal(readTool.inputSchema.properties?.max_bytes?.default, 8 * 1024);
+  assert.equal(readTool.inputSchema.properties?.max_lines?.maximum, 200);
+  assert.equal(readTool.inputSchema.properties?.max_bytes?.maximum, 32 * 1024);
+  assert.equal(searchTool.inputSchema.properties?.max_matches?.default, 20);
+  assert.equal(searchTool.inputSchema.properties?.max_bytes?.default, 8 * 1024);
+  assert.equal(searchTool.inputSchema.properties?.max_matches?.maximum, 50);
+  assert.equal(searchTool.inputSchema.properties?.max_bytes?.maximum, 32 * 1024);
   for (const tool of [readTool, searchTool]) {
     assert.deepEqual(tool.annotations, {
       readOnlyHint: true,
@@ -104,15 +119,15 @@ try {
     name: "open_workspace",
     arguments: { path: workspaceRoot },
   })) as ToolResult;
-  const workspaceId = String(opened.structuredContent?.workspaceId ?? "");
+  const workspaceId = String(opened.structuredContent?.workspace_id ?? "");
   assert.match(workspaceId, /^ws_/);
 
   const small = (await client.callTool({
     name: "bash",
-    arguments: { workspaceId, command: "printf 'SMALL_OUTPUT_OK\\n'" },
+    arguments: { workspace_id: workspaceId, command: "printf 'SMALL_OUTPUT_OK\\n'" },
   })) as ToolResult;
   assert.equal(resultText(small), "SMALL_OUTPUT_OK\n");
-  assert.equal(small.structuredContent?.outputId, undefined);
+  assert.equal(small.structuredContent?.output_id, undefined);
 
   const command = `awk 'BEGIN {
   print "BEGIN_LARGE_OUTPUT";
@@ -123,7 +138,7 @@ try {
 }'`;
   const bash = (await client.callTool({
     name: "bash",
-    arguments: { workspaceId, command },
+    arguments: { workspace_id: workspaceId, command },
   })) as ToolResult;
   assert.equal(bash.isError, undefined);
   const inline = resultText(bash);
@@ -134,19 +149,19 @@ try {
   assert.equal(inline.match(/END_LARGE_OUTPUT/g)?.length, 1);
   assert.doesNotMatch(inline, /LINE_05000_PAYLOAD/);
   assert.doesNotMatch(inline, /pi-bash-/);
-  assert.equal(bash.structuredContent?.outputLines, 10_002);
-  assert.equal(bash.structuredContent?.outputBytes, 280_036);
+  assert.equal(bash.structuredContent?.output_lines, 10_002);
+  assert.equal(bash.structuredContent?.output_bytes, 280_036);
   assert.equal(
-    bash.structuredContent?.outputSha256,
+    bash.structuredContent?.output_sha256,
     "6449f5b3bf1ad1d392347191bac3b8bf4c17b5e1a117e10ae23825e023b40e67",
   );
-  assert.equal(bash.structuredContent?.outputStoredCompletely, true);
-  assert.equal(bash.structuredContent?.stdoutStderrMerged, true);
-  assert.equal(bash.structuredContent?.retrievalAvailable, true);
-  assert.ok(Number(bash.structuredContent?.previewBytes) <= 4 * 1024);
-  assert.ok(Number(bash.structuredContent?.previewLines) < 10_002);
+  assert.equal(bash.structuredContent?.output_stored_completely, true);
+  assert.equal(bash.structuredContent?.stdout_stderr_merged, true);
+  assert.equal(bash.structuredContent?.retrieval_available, true);
+  assert.ok(Number(bash.structuredContent?.preview_bytes) <= 4 * 1024);
+  assert.ok(Number(bash.structuredContent?.preview_lines) < 10_002);
   assert.deepEqual(
-    (bash.structuredContent?.previewRanges as Array<{ kind: string }>).map(
+    (bash.structuredContent?.preview_ranges as Array<{ kind: string }>).map(
       (range) => range.kind,
     ),
     ["head", "tail"],
@@ -163,141 +178,141 @@ try {
     /LINE_05000_PAYLOAD/,
   );
 
-  const outputId = String(bash.structuredContent?.outputId ?? "");
-  assert.match(outputId, /^out_/);
+  const output_id = String(bash.structuredContent?.output_id ?? "");
+  assert.match(output_id, /^out_/);
 
   const defaultRead = (await client.callTool({
     name: "read_output",
-    arguments: { workspaceId, outputId },
+    arguments: { workspace_id: workspaceId, output_id },
   })) as ToolResult;
-  assert.ok(Number(defaultRead.structuredContent?.returnedLines) <= 100);
-  assert.ok(Number(defaultRead.structuredContent?.returnedBytes) <= 8 * 1024);
+  assert.ok(Number(defaultRead.structuredContent?.returned_lines) <= 100);
+  assert.ok(Number(defaultRead.structuredContent?.returned_bytes) <= 8 * 1024);
   assert.equal(defaultRead.structuredContent?.limited, true);
   assert.equal(defaultRead.structuredContent?.complete, false);
 
   const first = (await client.callTool({
     name: "read_output",
-    arguments: { workspaceId, outputId, startLine: 1, maxLines: 2 },
+    arguments: { workspace_id: workspaceId, output_id, start_line: 1, max_lines: 2 },
   })) as ToolResult;
   assert.match(resultText(first), /^BEGIN_LARGE_OUTPUT\nLINE_00001_PAYLOAD_00000017$/);
-  assert.ok(Number(first.structuredContent?.returnedBytes) <= 32 * 1024);
+  assert.ok(Number(first.structuredContent?.returned_bytes) <= 32 * 1024);
 
   const last = (await client.callTool({
     name: "read_output",
-    arguments: { workspaceId, outputId, startLine: 10_002, maxLines: 1 },
+    arguments: { workspace_id: workspaceId, output_id, start_line: 10_002, max_lines: 1 },
   })) as ToolResult;
   assert.equal(resultText(last), "END_LARGE_OUTPUT");
-  assert.equal(last.structuredContent?.reachedEnd, true);
+  assert.equal(last.structuredContent?.reached_end, true);
   assert.equal(last.structuredContent?.limited, true);
   assert.equal(last.structuredContent?.complete, false);
 
   const lastBytes = (await client.callTool({
     name: "read_output",
     arguments: {
-      workspaceId,
-      outputId,
-      startByte: 280_036 - 17,
-      maxBytes: 17,
+      workspace_id: workspaceId,
+      output_id,
+      start_byte: 280_036 - 17,
+      max_bytes: 17,
     },
   })) as ToolResult;
   assert.equal(resultText(lastBytes), "END_LARGE_OUTPUT\n");
   assert.equal(lastBytes.structuredContent?.mode, "bytes");
-  assert.equal(lastBytes.structuredContent?.reachedEnd, true);
+  assert.equal(lastBytes.structuredContent?.reached_end, true);
   assert.equal(lastBytes.structuredContent?.limited, true);
   assert.equal(lastBytes.structuredContent?.complete, false);
 
   const hardRead = (await client.callTool({
     name: "read_output",
     arguments: {
-      workspaceId,
-      outputId,
-      startLine: 1,
-      maxLines: 200,
-      maxBytes: 32 * 1024,
+      workspace_id: workspaceId,
+      output_id,
+      start_line: 1,
+      max_lines: 200,
+      max_bytes: 32 * 1024,
     },
   })) as ToolResult;
-  assert.equal(hardRead.structuredContent?.returnedLines, 200);
-  assert.ok(Number(hardRead.structuredContent?.returnedBytes) <= 32 * 1024);
+  assert.equal(hardRead.structuredContent?.returned_lines, 200);
+  assert.ok(Number(hardRead.structuredContent?.returned_bytes) <= 32 * 1024);
   await assertInvalidToolInput("read_output", {
-    workspaceId,
-    outputId,
-    maxLines: 201,
+    workspace_id: workspaceId,
+    output_id,
+    max_lines: 201,
   });
   await assertInvalidToolInput("read_output", {
-    workspaceId,
-    outputId,
-    maxBytes: 32 * 1024 + 1,
+    workspace_id: workspaceId,
+    output_id,
+    max_bytes: 32 * 1024 + 1,
   });
 
   const defaultSearch = (await client.callTool({
     name: "search_output",
-    arguments: { workspaceId, outputId, query: "LINE_" },
+    arguments: { workspace_id: workspaceId, output_id, query: "LINE_" },
   })) as ToolResult;
-  assert.equal(defaultSearch.structuredContent?.matchCount, 20);
-  assert.ok(Number(defaultSearch.structuredContent?.returnedBytes) <= 8 * 1024);
+  assert.equal(defaultSearch.structuredContent?.match_count, 20);
+  assert.ok(Number(defaultSearch.structuredContent?.returned_bytes) <= 8 * 1024);
   assert.equal(defaultSearch.structuredContent?.limited, true);
   const hardSearch = (await client.callTool({
     name: "search_output",
     arguments: {
-      workspaceId,
-      outputId,
+      workspace_id: workspaceId,
+      output_id,
       query: "LINE_",
-      maxMatches: 50,
-      maxBytes: 32 * 1024,
+      max_matches: 50,
+      max_bytes: 32 * 1024,
     },
   })) as ToolResult;
-  assert.equal(hardSearch.structuredContent?.matchCount, 50);
-  assert.ok(Number(hardSearch.structuredContent?.returnedBytes) <= 32 * 1024);
+  assert.equal(hardSearch.structuredContent?.match_count, 50);
+  assert.ok(Number(hardSearch.structuredContent?.returned_bytes) <= 32 * 1024);
   await assertInvalidToolInput("search_output", {
-    workspaceId,
-    outputId,
+    workspace_id: workspaceId,
+    output_id,
     query: "LINE_",
-    maxMatches: 51,
+    max_matches: 51,
   });
   await assertInvalidToolInput("search_output", {
-    workspaceId,
-    outputId,
+    workspace_id: workspaceId,
+    output_id,
     query: "LINE_",
-    maxBytes: 32 * 1024 + 1,
+    max_bytes: 32 * 1024 + 1,
   });
 
   for (const marker of ["BEGIN_LARGE_OUTPUT", "END_LARGE_OUTPUT"]) {
     const search = (await client.callTool({
       name: "search_output",
-      arguments: { workspaceId, outputId, query: marker },
+      arguments: { workspace_id: workspaceId, output_id, query: marker },
     })) as ToolResult;
     assert.match(resultText(search), new RegExp(marker));
-    assert.equal(search.structuredContent?.matchCount, 1);
+    assert.equal(search.structuredContent?.match_count, 1);
   }
 
   const failed = (await client.callTool({
     name: "bash",
     arguments: {
-      workspaceId,
+      workspace_id: workspaceId,
       command:
         "bash -c 'printf \"FAIL_BEGIN\\n\"; awk \"BEGIN { for (i=1;i<=4000;i++) printf \\\"FAIL_%05d_PAYLOAD\\\\n\\\", i }\"; printf \"FAIL_END\\n\"; exit 7'",
     },
   })) as ToolResult;
   assert.equal(failed.isError, true);
   assert.equal(failed.structuredContent?.termination, "error");
-  assert.equal(failed.structuredContent?.outputStoredCompletely, true);
-  const failedOutputId = String(failed.structuredContent?.outputId ?? "");
+  assert.equal(failed.structuredContent?.output_stored_completely, true);
+  const failedOutputId = String(failed.structuredContent?.output_id ?? "");
   assert.match(failedOutputId, /^out_/);
   const failedFirst = (await client.callTool({
     name: "read_output",
     arguments: {
-      workspaceId,
-      outputId: failedOutputId,
-      startLine: 1,
-      maxLines: 1,
+      workspace_id: workspaceId,
+      output_id: failedOutputId,
+      start_line: 1,
+      max_lines: 1,
     },
   })) as ToolResult;
   assert.equal(resultText(failedFirst), "FAIL_BEGIN");
   const failedLast = (await client.callTool({
     name: "search_output",
     arguments: {
-      workspaceId,
-      outputId: failedOutputId,
+      workspace_id: workspaceId,
+      output_id: failedOutputId,
       query: "FAIL_END",
     },
   })) as ToolResult;
@@ -306,15 +321,15 @@ try {
   const malformed = (await client.callTool({
     name: "read_output",
     arguments: {
-      workspaceId,
-      outputId: "../../etc/passwd",
-      startLine: 1,
+      workspace_id: workspaceId,
+      output_id: "../../etc/passwd",
+      start_line: 1,
     },
   })) as ToolResult;
   assert.equal(malformed.isError, true);
   assert.match(resultText(malformed), /Invalid outputId/);
 } finally {
   await client.close();
-  await runtime.server.close();
-  runtime.close();
+  await server.close();
+  workspaceStore.close();
 }

@@ -8,8 +8,13 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import type { BashOperations } from "@earendil-works/pi-coding-agent";
 import { loadConfig } from "./config.js";
 import { runShellTool } from "./pi-tools.js";
+import { ProcessSessionManager } from "./process-sessions.js";
+import { createReviewCheckpointManager } from "./review-checkpoints.js";
 import { createSafeBashOperations } from "./safe-bash-operations.js";
-import { createMcpServerForTesting } from "./server.js";
+import { createMcpServer } from "./server.js";
+import { writeTestDevspaceConfig } from "./test-support/config.js";
+import { SqliteWorkspaceStore } from "./workspace-store.js";
+import { WorkspaceRegistry } from "./workspaces.js";
 
 process.umask(0o077);
 
@@ -170,21 +175,30 @@ const workspace = mkdtempSync(join(tmpdir(), "devspace-cancel-workspace-"));
 // Exercise the official MCP cancellation path. One JSON-RPC request launches
 // exactly one shell, cancellation cleans its descendants promptly, and the
 // same initialized session is immediately reusable.
-const stateDir = mkdtempSync(join(tmpdir(), "devspace-cancel-state-"));
-const configDir = mkdtempSync(join(tmpdir(), "devspace-cancel-config-"));
-const config = loadConfig({
-  DEVSPACE_CONFIG_DIR: configDir,
-  DEVSPACE_ALLOWED_ROOTS: workspace,
-  DEVSPACE_STATE_DIR: stateDir,
-  DEVSPACE_OAUTH_OWNER_TOKEN: "synthetic-test-owner-token",
-  DEVSPACE_TOOL_MODE: "minimal",
-  DEVSPACE_WIDGETS: "off",
-  DEVSPACE_LOG_TOOL_CALLS: "0",
-  DEVSPACE_LOG_SHELL_COMMANDS: "0",
+const root = mkdtempSync(join(tmpdir(), "devspace-cancel-test-"));
+const stateDir = join(root, "state");
+const configDir = join(root, "config");
+const env = writeTestDevspaceConfig(configDir, {
+  server: { port: 1 },
+  workspaces: { allowedRoots: [workspace], worktreeRoot: join(root, ".worktrees") },
+  storage: { stateDir },
+  ui: { enabled: false },
+  logging: { toolCalls: false, shellCommands: false },
 });
-const runtime = createMcpServerForTesting(config);
+const config = loadConfig(env);
+const workspaceStore = new SqliteWorkspaceStore(config.stateDir);
+const workspaces = new WorkspaceRegistry(config, workspaceStore);
+const server = createMcpServer(
+  config,
+  "claude",
+  workspaces,
+  createReviewCheckpointManager(),
+  new ProcessSessionManager(),
+  () => [],
+  [],
+);
 const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
-await runtime.server.connect(serverTransport);
+await server.connect(serverTransport);
 const client = new Client({
   name: "cancellation-integration-test",
   version: "1.0.0",
@@ -196,7 +210,7 @@ try {
     name: "open_workspace",
     arguments: { path: workspace },
   }) as ToolResult;
-  const workspaceId = String(opened.structuredContent?.workspaceId);
+  const workspaceId = String(opened.structuredContent?.workspace_id ?? "");
 
   {
     const baseline = new Set(descendants(process.pid));
@@ -205,7 +219,7 @@ try {
       {
         name: "bash",
         arguments: {
-          workspaceId,
+          workspace_id: workspaceId,
           command: "bash -c 'sleep 30 & wait'",
           timeout: 20,
         },
@@ -221,7 +235,7 @@ try {
 
     const reused = await client.callTool({
       name: "bash",
-      arguments: { workspaceId, command: "printf 'REUSE_OK\\n'" },
+      arguments: { workspace_id: workspaceId, command: "printf 'REUSE_OK\\n'" },
     }) as ToolResult;
     assert.equal(resultText(reused), "REUSE_OK\n");
   }
@@ -233,7 +247,7 @@ try {
     const first = new AbortController();
     const second = new AbortController();
     const arguments_ = {
-      workspaceId,
+      workspace_id: workspaceId,
       command: "bash -c 'sleep 30 & wait'",
       timeout: 20,
     };
@@ -258,7 +272,8 @@ try {
   }
 } finally {
   await client.close();
-  runtime.close();
+  await server.close();
+  workspaceStore.close();
 }
 
 // Keep the injected interface compile-checked as Pi evolves.
