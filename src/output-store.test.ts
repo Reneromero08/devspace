@@ -368,3 +368,18 @@ const after = restarted.createProcessCapture("ws_a");
 after.append("abcdef");
 assert.equal(after.snapshot()!.storedBytes, 2);
 after.finish();
+
+
+const boundaryCapture = store.createProcessCapture("ws_a");
+boundaryCapture.append("x".repeat(65534) + "NEEDLE tail\n");
+boundaryCapture.append("NEE\nDLE\nNEEDLE second\n");
+boundaryCapture.append("z".repeat(65536) + "NEEDLE final");
+const boundaryRecord = boundaryCapture.snapshot()!;
+const boundaryHits = store.search(boundaryRecord.outputId, "ws_a", "NEEDLE");
+assert.deepEqual(boundaryHits.matches.map(m => m.line), [1, 4, 5]);
+assert.equal(boundaryHits.matches[0]!.matchByte, 65534);
+assert.match(boundaryHits.matches[0]!.text, /^NEEDLE/);
+assert.match(boundaryHits.matches[2]!.text, /^NEEDLE final/);
+assert.equal(store.search(boundaryRecord.outputId, "ws_a", "missing").matches.length, 0);
+assert.equal(store.search(boundaryRecord.outputId, "ws_a", "NEEDLE", 1).limited, true);
+boundaryCapture.finish();

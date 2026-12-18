@@ -592,28 +592,26 @@ export class OutputStore {
     let limited = !record.storedComplete;
     const needle = Buffer.from(query);
     let number = 0;
-    for (const line of this.lineRanges(record)) {
-      number++;
-      let match = -1;
-      for (let offset = line.start; offset < line.end; offset += 65536) {
-        const chunk = this.readSlice(record, offset, Math.min(65536 + needle.length - 1, line.end - offset));
-        const found = chunk.indexOf(needle);
-        if (found >= 0) { match = offset + found; break; }
+    const fd = openSync(this.logPath(record.outputId), constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+    try {
+      for (const line of this.matchingLineRanges(fd, record.storedBytes, needle)) {
+        number = line.number;
+        const match = line.match;
+        if (match < 0) continue;
+        const prefix = `${number}:`;
+        const remaining = requestedBytes - returnedBytes - (matches.length ? 1 : 0) - Buffer.byteLength(prefix);
+        if (matches.length >= requestedMatches || remaining < 1) { limited = true; break; }
+        const shortened = line.end - line.start > remaining;
+        const start = shortened ? match : line.start;
+        const bytes = this.readDescriptorSlice(fd, start, Math.min(remaining, line.end - start));
+        let excerpt = bytes.toString("utf8");
+        while (Buffer.byteLength(excerpt) > remaining) excerpt = Array.from(excerpt).slice(0, -1).join("");
+        if (!excerpt) { limited = true; break; }
+        matches.push({ line: number, text: excerpt, ...(shortened ? { matchByte: match - line.start, shortened } : {}) });
+        returnedBytes += Buffer.byteLength(prefix + excerpt) + (matches.length > 1 ? 1 : 0);
+        if (shortened) limited = true;
       }
-      if (match < 0) continue;
-      const prefix = `${number}:`;
-      const remaining = requestedBytes - returnedBytes - (matches.length ? 1 : 0) - Buffer.byteLength(prefix);
-      if (matches.length >= requestedMatches || remaining < 1) { limited = true; break; }
-      const shortened = line.end - line.start > remaining;
-      const start = shortened ? match : line.start;
-      const bytes = this.readSlice(record, start, Math.min(remaining, line.end - start));
-      let excerpt = bytes.toString("utf8");
-      while (Buffer.byteLength(excerpt) > remaining) excerpt = Array.from(excerpt).slice(0, -1).join("");
-      if (!excerpt) { limited = true; break; }
-      matches.push({ line: number, text: excerpt, ...(shortened ? { matchByte: match - line.start, shortened } : {}) });
-      returnedBytes += Buffer.byteLength(prefix + excerpt) + (matches.length > 1 ? 1 : 0);
-      if (shortened) limited = true;
-    }
+    } finally { closeSync(fd); }
     return { record, query, matches, returnedBytes, limited };
   }
 
@@ -780,18 +778,55 @@ export class OutputStore {
     return descriptor;
   }
 
+  private readDescriptorSlice(fd: number, offset: number, length: number): Buffer {
+    const buffer = Buffer.alloc(length);
+    let count = 0;
+    while (count < length) {
+      const n = readSync(fd, buffer, count, length - count, offset + count);
+      if (!n) break;
+      count += n;
+    }
+    return buffer.subarray(0, count);
+  }
+
   private readSlice(record: StoredOutputRecord, offset: number, length: number): Buffer {
     const fd = openSync(this.logPath(record.outputId), constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
-    try {
-      const buffer = Buffer.alloc(length);
-      let count = 0;
-      while (count < length) {
-        const n = readSync(fd, buffer, count, length - count, offset + count);
-        if (!n) break;
-        count += n;
+    try { return this.readDescriptorSlice(fd, offset, length); }
+    finally { closeSync(fd); }
+  }
+
+  /** Scan each chunk once; carry only the suffix needed for a boundary match. */
+  private *matchingLineRanges(fd: number, length: number, needle: Buffer):
+    Generator<{ start: number; end: number; number: number; match: number }> {
+    let start = 0;
+    let number = 1;
+    let match = -1;
+    let overlap = Buffer.alloc(0);
+    for (let offset = 0; offset < length;) {
+      const chunk = this.readDescriptorSlice(fd, offset, Math.min(65536, length - offset));
+      if (!chunk.length) break;
+      let cursor = 0;
+      while (cursor < chunk.length) {
+        const newline = chunk.indexOf(10, cursor);
+        const end = newline < 0 ? chunk.length : newline;
+        const part = chunk.subarray(cursor, end);
+        if (match < 0) {
+          const candidate = overlap.length ? Buffer.concat([overlap, part]) : part;
+          const found = candidate.indexOf(needle);
+          if (found >= 0) match = offset + cursor - overlap.length + found;
+          overlap = Buffer.from(candidate.subarray(Math.max(0, candidate.length - (needle.length - 1))));
+        }
+        if (newline < 0) break;
+        if (match >= 0) yield { start, end: offset + end, number, match };
+        start = offset + end + 1;
+        number++;
+        match = -1;
+        overlap = Buffer.alloc(0);
+        cursor = end + 1;
       }
-      return buffer.subarray(0, count);
-    } finally { closeSync(fd); }
+      offset += chunk.length;
+    }
+    if (start < length && match >= 0) yield { start, end: length, number, match };
   }
 
   private *lineRanges(record: StoredOutputRecord): Generator<{ start: number; end: number }> {
