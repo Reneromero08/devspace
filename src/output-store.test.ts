@@ -10,6 +10,7 @@ import {
   rmSync,
   symlinkSync,
   writeFileSync,
+  utimesSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -312,3 +313,27 @@ assert.equal(store.readLines(long.outputId, "ws_a", 999).startLine, 2);
 assert.equal(store.readBytes(long.outputId, "ws_a", 999999).startByte, long.bytes);
 assert.ok(store.preview(long, 4).bytes <= 4);
 lazy.finish();
+
+
+const recoveryRoot = mkdtempSync(join(tmpdir(), "devspace-recovery-"));
+const recoveryClock = new Date(Date.now() + 48 * 60 * 60 * 1000);
+const orphanId = "out_" + "a".repeat(32);
+const activeId = "out_" + "b".repeat(32);
+const orphan = join(recoveryRoot, orphanId + ".log");
+const active = join(recoveryRoot, activeId + ".log");
+const temporary = join(recoveryRoot, orphanId + ".json.2147483647.abcdef123456");
+for (const path of [orphan, active, temporary]) {
+  writeFileSync(path, "fixture", { mode: 0o600 });
+  utimesSync(path, new Date(0), new Date(0));
+}
+writeFileSync(join(recoveryRoot, activeId + ".owner." + process.pid), "");
+const recovered = new OutputStore({ root: recoveryRoot, now: () => recoveryClock });
+assert.equal(existsSync(orphan), false);
+assert.equal(existsSync(temporary), false);
+assert.equal(existsSync(active), true);
+const capture = recovered.createProcessCapture("ws_a");
+capture.append("still active");
+const captured = capture.snapshot()!;
+new OutputStore({ root: recoveryRoot, now: () => recoveryClock });
+assert.equal(recovered.get(captured.outputId, "ws_a").storedComplete, true);
+capture.finish();

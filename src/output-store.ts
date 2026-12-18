@@ -220,6 +220,7 @@ export class OutputStore {
       throw new Error("Output store root must be a real directory.");
     }
     chmodSync(this.root, 0o700);
+    this.reconcileAbandonedFiles();
     this.cleanupExpired();
     this.accountedBytes = this.currentStoredBytes();
   }
@@ -229,6 +230,7 @@ export class OutputStore {
     this.cleanupExpired();
     const outputId = `out_${randomBytes(24).toString("base64url")}`;
     const path = this.logPath(outputId);
+    const ownerPath = join(this.root, `${outputId}.owner.${process.pid}`);
     let allocated = false;
     const hash = createHash("sha256");
     const createdAt = this.clock().toISOString();
@@ -250,10 +252,11 @@ export class OutputStore {
     };
 
     return {
-      finish: () => { try { if (allocated) snapshot(); } finally { this.activeCaptures.delete(outputId); } },
+      finish: () => { try { if (allocated) snapshot(); } finally { this.activeCaptures.delete(outputId); rmSync(ownerPath, { force: true }); } },
       append: (output: string | Buffer) => {
         if (!output) return;
         if (!allocated) {
+          writePrivateFile(ownerPath, "");
           writePrivateFile(path, "");
           allocated = true;
           this.activeCaptures.set(outputId, snapshot);
@@ -638,12 +641,52 @@ export class OutputStore {
     };
   }
 
+  /** Reclaim only expired, recognizable output artifacts, never live captures. */
+  private reconcileAbandonedFiles(): void {
+    const names = readdirSync(this.root);
+    const present = new Set(names);
+    const live = new Set<string>();
+    const expired = (name: string): boolean => {
+      const stat = lstatSync(join(this.root, name));
+      return stat.isFile() && !stat.isSymbolicLink() &&
+        stat.mtimeMs + this.retentionMs <= this.clock().getTime();
+    };
+    const ownerAlive = (pid: number): boolean => {
+      try { process.kill(pid, 0); return true; }
+      catch (error) { return (error as NodeJS.ErrnoException).code !== "ESRCH"; }
+    };
+    for (const name of names) {
+      const owner = /^(out_[A-Za-z0-9_-]{32})\.owner\.(\d+)$/.exec(name);
+      if (owner && ownerAlive(Number(owner[2]))) live.add(owner[1]!);
+    }
+    for (const name of names) {
+      const log = /^(out_[A-Za-z0-9_-]{32})\.log$/.exec(name);
+      const temp = /^(out_[A-Za-z0-9_-]{32})\.json\.(\d+)\.[0-9a-f]{12}$/.exec(name);
+      const owner = /^(out_[A-Za-z0-9_-]{32})\.owner\.(\d+)$/.exec(name);
+      try {
+        if (log && !live.has(log[1]!) && !present.has(`${log[1]}.json`) && expired(name)) {
+          rmSync(join(this.root, name), { force: true });
+        } else if ((temp || owner) && !ownerAlive(Number((temp ?? owner)![2])) && expired(name)) {
+          rmSync(join(this.root, name), { force: true });
+        }
+      } catch {
+        // A concurrent writer may have renamed the artifact; retry next startup.
+      }
+    }
+  }
+
   cleanupExpired(): void {
     const now = this.clock().getTime();
-    for (const name of readdirSync(this.root)) {
+    const names = readdirSync(this.root);
+    for (const name of names) {
       if (!name.endsWith(".json")) continue;
       const outputId = name.slice(0, -5);
-      if (!OUTPUT_ID_PATTERN.test(outputId) || this.activeCaptures.has(outputId)) continue;
+      if (!OUTPUT_ID_PATTERN.test(outputId) || this.activeCaptures.has(outputId) || names.some(name => {
+        if (!name.startsWith(`${outputId}.owner.`)) return false;
+        const pid = Number(name.slice(outputId.length + 7));
+        if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+        try { process.kill(pid, 0); return true; } catch (error) { return (error as NodeJS.ErrnoException).code !== "ESRCH"; }
+      })) continue;
       try {
         const record = this.readRecord(outputId);
         if (new Date(record.expiresAt).getTime() <= now) this.remove(outputId);
