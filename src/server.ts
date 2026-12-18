@@ -180,7 +180,7 @@ function serverInstructions(
     : "";
 
   const agents = `Follow instructions returned by ${toolNames.openWorkspace}. Before working under a path listed in available_agents_files, use ${toolNames.read} to inspect that instruction file and follow it. `;
-  const common = `Call ${toolNames.openWorkspace} when starting work in a project folder or isolated worktree without a usable workspace_id, then reuse the returned workspace_id for subsequent operations in that workspace. When Bash returns an output_id, use ${toolNames.readOutput} or ${toolNames.searchOutput} for targeted retrieval; do not reconstruct the entire stored output.`;
+  const common = `Call ${toolNames.openWorkspace} when starting work in a project folder or isolated worktree without a usable workspace_id, then reuse the returned workspace_id for subsequent operations in that workspace. When bash, exec_command, or write_stdin returns an output_id, use ${toolNames.readOutput} or ${toolNames.searchOutput} for targeted retrieval; do not reconstruct the entire stored output.`;
 
   return `${common} ${toolSurface.instructions({ agents, skills })}${artifactInstruction}${showChangesInstruction}`;
 }
@@ -485,6 +485,7 @@ function registerMcpSurface(
   codeModeExecutions?: CodeModeExecutions,
   workspaceActivityJournal?: WorkspaceActivityJournal,
 ): void {
+  processSessions.setOutputStore(outputStore);
   const registrationTarget = trackToolActivity || workspaceActivityJournal
     ? withObservedToolHandlers(server, { trackToolActivity, workspaceActivityJournal })
     : server;
@@ -793,10 +794,10 @@ function registerMcpSurface(
     {
       title: "Read stored command output",
       description:
-        "Read one bounded line or byte range from stored Bash output. The output_id is opaque, is not a filesystem path, is bound to its originating workspace, and expires. Do not automatically paginate or repeatedly call read_output to reconstruct an entire stored output. Prefer complete-output metadata and search_output first; read only ranges needed by the current task, using first or final chunks to check boundary markers. Use SHA-256, line count, and byte count to verify completeness. Large output remains outside immediate model context by design. A returned chunk is not necessarily the complete output. Defaults to 100 lines and 8 KiB; explicit requests above 200 lines or 32 KiB are rejected.",
+        "Read one bounded line or byte range from stored command output. The output_id is opaque, is not a filesystem path, is bound to its originating workspace, and expires. Do not automatically paginate or repeatedly call read_output to reconstruct an entire stored output. Prefer complete-output metadata and search_output first; read only ranges needed by the current task, using first or final chunks to check boundary markers. Use SHA-256, line count, and byte count to verify completeness. Large output remains outside immediate model context by design. A returned chunk is not necessarily the complete output. Defaults to 100 lines and 8 KiB; explicit requests above 200 lines or 32 KiB are rejected.",
       inputSchema: {
         workspace_id: z.string().describe(workspaceIdDescription),
-        output_id: z.string().describe("Opaque output identifier returned by Bash."),
+        output_id: z.string().describe("Opaque output identifier returned by bash, exec_command, or write_stdin."),
         start_line: z.number().int().positive().optional().describe("1-indexed first line. Defaults to 1."),
         max_lines: z.number().int().positive().max(MAX_RETRIEVAL_LINES)
           .default(DEFAULT_RETRIEVAL_LINES)
@@ -908,10 +909,10 @@ function registerMcpSurface(
     {
       title: "Search stored command output",
       description:
-        "Search stored Bash output for a bounded set of exact, case-sensitive line matches. Prefer complete-output metadata and this tool before reading chunks. Do not use searches or repeated read_output calls to reconstruct an entire stored output; request only evidence needed for the current task. Use first/final reads for boundary markers and SHA-256, line count, and byte count for completeness. Large output remains outside immediate model context by design. The opaque output_id is not a filesystem path, is workspace-bound, and expires. A returned match set is not necessarily the complete output. Defaults to 20 matches and 8 KiB; explicit requests above 50 matches or 32 KiB are rejected.",
+        "Search stored command output for a bounded set of exact, case-sensitive line matches. Prefer complete-output metadata and this tool before reading chunks. Do not use searches or repeated read_output calls to reconstruct an entire stored output; request only evidence needed for the current task. Use first/final reads for boundary markers and SHA-256, line count, and byte count for completeness. Large output remains outside immediate model context by design. The opaque output_id is not a filesystem path, is workspace-bound, and expires. A returned match set is not necessarily the complete output. Defaults to 20 matches and 8 KiB; explicit requests above 50 matches or 32 KiB are rejected.",
       inputSchema: {
         workspace_id: z.string().describe(workspaceIdDescription),
-        output_id: z.string().describe("Opaque output identifier returned by Bash."),
+        output_id: z.string().describe("Opaque output identifier returned by bash, exec_command, or write_stdin."),
         query: z.string().min(1).max(256).describe("Exact case-sensitive string to find."),
         max_matches: z.number().int().positive().max(MAX_SEARCH_MATCHES)
           .default(DEFAULT_SEARCH_MATCHES)

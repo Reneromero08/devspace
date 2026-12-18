@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -332,4 +333,66 @@ try {
   await client.close();
   await server.close();
   workspaceStore.close();
+}
+
+// Exercise the same MCP surface used by ChatGPT, including cumulative polling.
+const codexStore = new SqliteWorkspaceStore(config.stateDir);
+const codexWorkspaces = new WorkspaceRegistry(config, codexStore);
+const manager = new ProcessSessionManager({ maxBufferCharacters: 128 });
+const codexServer = createMcpServer(config, "codex", codexWorkspaces,
+  createReviewCheckpointManager(), manager, () => [], []);
+const [ct, st] = InMemoryTransport.createLinkedPair();
+const codex = new Client({ name: "codex-output-test", version: "1" });
+await codexServer.connect(st);
+await codex.connect(ct);
+try {
+  const call = async (name: string, arguments_: Record<string, unknown>) =>
+    await codex.callTool({ name, arguments: arguments_ }) as ToolResult;
+  const opened = await call("open_workspace", { path: workspaceRoot });
+  const workspace_id = String(opened.structuredContent?.workspace_id);
+  const expected = Array.from({ length: 1000 }, (_, i) => `LINE_${i} payload\n`).join("");
+  const command = "awk 'BEGIN {for(i=0;i<1000;i++) printf \"LINE_%d payload\\n\",i}'";
+  for (const exit of [0, 7]) {
+    const result = await call("exec_command", { workspace_id, cmd: command + "; exit " + exit, max_output_tokens: 100 });
+    const meta = result.structuredContent!;
+    assert.equal(meta.exit_code, exit);
+    assert.equal(meta.output_truncated, true);
+    assert.equal(meta.output_stored_completely, true);
+    assert.equal(meta.output_bytes, Buffer.byteLength(expected));
+    assert.equal(meta.output_lines, 1000);
+    assert.equal(meta.output_sha256, createHash("sha256").update(expected).digest("hex"));
+    assert.equal(meta.retrieval_available, true);
+    assert.ok(meta.expires_at);
+    const output_id = meta.output_id;
+    const ranges = meta.preview_ranges as Array<{kind: string; start_byte: number; end_byte: number}>;
+    assert.equal(expected[ranges[0]!.end_byte - 1], "\n");
+    assert.equal(expected[ranges[1]!.start_byte - 1], "\n");
+    const found = await call("search_output", { workspace_id, output_id, query: "LINE_500 payload" });
+    assert.match(resultText(found), /LINE_500 payload/);
+    const first = await call("read_output", { workspace_id, output_id, start_line: 1, max_lines: 1 });
+    assert.match(resultText(first), /LINE_0 payload/);
+    const other = await call("read_output", { workspace_id: "ws_invalid", output_id });
+    assert.equal(other.isError, true);
+  }
+  // A yield timeout returns a running session, not a command failure.
+  const started = await call("exec_command", { workspace_id, cmd: "printf 'FIRST\\n'; sleep 1; printf 'SECOND\\n'; sleep 10", yield_time_ms: 200 });
+  const initial = started.structuredContent!;
+  assert.equal(initial.running, true);
+  assert.equal(initial.output_lines, 1);
+  const session_id = initial.session_id;
+  const output_id = initial.output_id;
+  const polled = await call("write_stdin", { workspace_id, session_id, yield_time_ms: 1500 });
+  assert.equal(polled.structuredContent?.output_id, output_id);
+  assert.equal(polled.structuredContent?.output_lines, 2);
+  const stopped = await call("write_stdin", { workspace_id, session_id, chars: "\u0003", yield_time_ms: 2000 });
+  assert.equal(stopped.structuredContent?.running, false);
+  assert.equal(stopped.structuredContent?.output_id, output_id);
+  assert.equal(stopped.structuredContent?.output_sha256, createHash("sha256").update("FIRST\nSECOND\n").digest("hex"));
+  const both = await call("read_output", { workspace_id, output_id });
+  assert.match(resultText(both), /FIRST[\s\S]*SECOND/);
+} finally {
+  manager.shutdown();
+  await codex.close();
+  await codexServer.close();
+  codexStore.close();
 }

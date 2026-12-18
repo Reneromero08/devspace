@@ -1,3 +1,4 @@
+import { DEFAULT_OUTPUT_PREVIEW_BYTES, type OutputStore, type StoredOutputRecord, type OutputPreview } from "./output-store.js";
 import { optionalFields } from "./json-value.js";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { spawn } from "node:child_process";
@@ -54,6 +55,8 @@ export interface ProcessSnapshot {
   sessionId?: number;
   output: string;
   outputTruncated: boolean;
+  captureFailed?: boolean;
+  storedOutput?: { record: StoredOutputRecord; preview: OutputPreview };
   running: boolean;
   exitCode?: number;
   signal?: string;
@@ -74,6 +77,8 @@ interface ProcessSession {
   columns: number;
   rows: number;
   buffer: HeadTailBuffer;
+  capture?: ReturnType<OutputStore["createProcessCapture"]>;
+  captureFailed?: boolean;
   running: boolean;
   exitCode?: number;
   signal?: string;
@@ -83,6 +88,7 @@ interface ProcessSession {
 }
 
 interface ProcessSessionManagerOptions {
+  outputStore?: OutputStore;
   maxBufferCharacters?: number;
   completedSessionTtlMs?: number;
 }
@@ -297,8 +303,14 @@ export class ProcessSessionManager {
   private readonly maxBufferCharacters: number;
   private readonly completedSessionTtlMs: number;
   private nextSessionId = 1;
+  private outputStore?: OutputStore;
+
+  setOutputStore(store: OutputStore): void {
+    this.outputStore = store;
+  }
 
   constructor(options: ProcessSessionManagerOptions = {}) {
+    this.outputStore = options.outputStore;
     this.maxBufferCharacters = options.maxBufferCharacters ?? DEFAULT_BUFFER_CHARACTERS;
     this.completedSessionTtlMs = options.completedSessionTtlMs ?? COMPLETED_SESSION_TTL_MS;
   }
@@ -319,6 +331,7 @@ export class ProcessSessionManager {
       if (input.tty && process.platform !== "win32") await this.startPty(session, input);
       else this.startPipe(session, input);
     } catch (error) {
+      session.capture?.finish();
       this.sessions.delete(session.id);
       throw error;
     }
@@ -421,6 +434,7 @@ export class ProcessSessionManager {
       columns: terminalSize(input.columns, DEFAULT_COLUMNS),
       rows: terminalSize(input.rows, DEFAULT_ROWS),
       buffer: new HeadTailBuffer(this.maxBufferCharacters),
+      capture: this.outputStore?.createProcessCapture(input.workspaceId),
       running: true,
       exitPromise,
       resolveExit,
@@ -448,8 +462,8 @@ export class ProcessSessionManager {
       kill: (signal = "SIGTERM") => terminateProcessTree(child, signal, detached),
       resize: input.tty ? () => undefined : undefined,
     };
-    child.stdout.on("data", (data: Buffer) => this.append(session, data.toString("utf8")));
-    child.stderr.on("data", (data: Buffer) => this.append(session, data.toString("utf8")));
+    child.stdout.setEncoding("utf8").on("data", (data: string) => this.append(session, data));
+    child.stderr.setEncoding("utf8").on("data", (data: string) => this.append(session, data));
     child.on("error", (error) => this.append(session, `${error.message}\n`));
     child.on("close", (code, signal) => this.finish(session, code ?? undefined, signal ?? undefined));
   }
@@ -493,6 +507,7 @@ export class ProcessSessionManager {
     session.running = false;
     session.exitCode = exitCode;
     session.signal = signal;
+    session.capture?.finish();
     session.resolveExit();
     session.cleanupTimer = setTimeout(
       () => this.sessions.delete(session.id),
@@ -502,6 +517,13 @@ export class ProcessSessionManager {
   }
 
   private append(session: ProcessSession, output: string): void {
+    try {
+      session.capture?.append(output);
+    } catch {
+      session.capture?.finish();
+      session.capture = undefined;
+      session.captureFailed = true;
+    }
     session.buffer.append(output);
   }
 
@@ -510,10 +532,15 @@ export class ProcessSessionManager {
     const maxCharacters = Math.max(256, limit * 4);
     const buffered = session.buffer.drain(maxCharacters);
 
+    const record = session.capture?.snapshot();
+    const preview = record && this.outputStore?.preview(record, Math.min(maxCharacters, DEFAULT_OUTPUT_PREVIEW_BYTES));
+    const storedOutput = record && preview ? { record, preview } : undefined;
     return {
+      storedOutput,
+      captureFailed: session.captureFailed,
       sessionId: session.running ? session.id : undefined,
-      output: buffered.output,
-      outputTruncated: buffered.truncated,
+      output: preview?.text ?? buffered.output,
+      outputTruncated: record && preview ? !record.storedComplete || preview.ranges.some(range => range.kind !== "full") : buffered.truncated,
       running: session.running,
       exitCode: session.exitCode,
       signal: session.signal,

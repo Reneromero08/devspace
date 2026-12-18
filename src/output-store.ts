@@ -197,6 +197,7 @@ function writeAll(descriptor: number, buffer: Buffer): void {
 
 export class OutputStore {
   readonly root: string;
+  private readonly activeCaptures = new Set<string>();
   private readonly clock: () => Date;
   private readonly retentionMs: number;
   private readonly maxStoredBytes: number;
@@ -215,6 +216,61 @@ export class OutputStore {
     }
     chmodSync(this.root, 0o700);
     this.cleanupExpired();
+  }
+
+  /** Capture merged process output incrementally, before any preview truncation. */
+  createProcessCapture(workspaceId: string) {
+    this.cleanupExpired();
+    const outputId = `out_${randomBytes(24).toString("base64url")}`;
+    const path = this.logPath(outputId);
+    writePrivateFile(path, "");
+    const hash = createHash("sha256");
+    const createdAt = this.clock().toISOString();
+    let bytes = 0;
+    let storedBytes = 0;
+    let newlines = 0;
+    let lastByte: number | undefined;
+    const snapshot = (): StoredOutputRecord => {
+      const record: StoredOutputRecord = {
+        schemaVersion: "devspace.output.v1", outputId, workspaceId, createdAt,
+        expiresAt: new Date(this.clock().getTime() + this.retentionMs).toISOString(),
+        status: "complete", bytes,
+        lines: bytes === 0 ? 0 : newlines + (lastByte === 0x0a ? 0 : 1),
+        sha256: hash.copy().digest("hex"), storedBytes,
+        storedComplete: storedBytes === bytes, streamsMerged: true,
+      };
+      this.writeRecord(record);
+      return record;
+    };
+    snapshot();
+    this.activeCaptures.add(outputId);
+    return {
+      finish: () => { this.activeCaptures.delete(outputId); },
+      append: (output: string) => {
+        if (!output) return;
+        const chunk = Buffer.from(output, "utf8");
+        const capacity = storedBytes === bytes ? Math.max(0, Math.min(
+          this.maxStoredBytes - storedBytes,
+          this.maxTotalBytes - this.currentStoredBytes(),
+        )) : 0;
+        if (capacity > 0) {
+          const descriptor = openSync(path, constants.O_WRONLY | constants.O_APPEND | (constants.O_NOFOLLOW ?? 0));
+          try {
+            const retained = chunk.subarray(0, capacity);
+            writeAll(descriptor, retained);
+            storedBytes += retained.length;
+          } finally {
+            closeSync(descriptor);
+          }
+        }
+        hash.update(chunk);
+        bytes += chunk.length;
+        for (const byte of chunk) if (byte === 0x0a) newlines++;
+        lastByte = chunk.at(-1);
+        snapshot();
+      },
+      snapshot,
+    };
   }
 
   importPiBashOutput(
@@ -315,7 +371,7 @@ export class OutputStore {
     if (record.workspaceId !== workspaceId) {
       throw new Error("Output does not belong to this workspace.");
     }
-    if (new Date(record.expiresAt).getTime() <= this.clock().getTime()) {
+    if (!this.activeCaptures.has(outputId) && new Date(record.expiresAt).getTime() <= this.clock().getTime()) {
       this.remove(outputId);
       throw new Error("Output has expired.");
     }
@@ -529,11 +585,19 @@ export class OutputStore {
       headBudget,
       headEndForLines(stored, linesPerSide),
     );
+    if (headEnd < stored.length && headEnd > 0 && stored[headEnd - 1] !== 0x0a) {
+      const boundary = stored.lastIndexOf(0x0a, headEnd - 1);
+      if (boundary >= 0) headEnd = boundary + 1;
+    }
     while (headEnd > 0 && isUtf8Continuation(stored[headEnd])) headEnd -= 1;
     let tailStart = Math.max(
       stored.length - tailBudget,
       tailStartForLines(stored, linesPerSide),
     );
+    if (tailStart > 0 && stored[tailStart - 1] !== 0x0a) {
+      const boundary = stored.indexOf(0x0a, tailStart);
+      if (boundary >= 0 && boundary + 1 < stored.length) tailStart = boundary + 1;
+    }
     while (
       tailStart < stored.length &&
       isUtf8Continuation(stored[tailStart])
@@ -562,7 +626,7 @@ export class OutputStore {
     for (const name of readdirSync(this.root)) {
       if (!name.endsWith(".json")) continue;
       const outputId = name.slice(0, -5);
-      if (!OUTPUT_ID_PATTERN.test(outputId)) continue;
+      if (!OUTPUT_ID_PATTERN.test(outputId) || this.activeCaptures.has(outputId)) continue;
       try {
         const record = this.readRecord(outputId);
         if (new Date(record.expiresAt).getTime() <= now) this.remove(outputId);

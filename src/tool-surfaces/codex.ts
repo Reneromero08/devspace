@@ -58,11 +58,45 @@ function processOutputSchema(): Parameters<typeof z.object>[0] {
     signal: z.string().optional(),
     wall_time_ms: z.number().nonnegative(),
     output_truncated: z.boolean(),
+    output_id: z.string().optional(),
+    output_stored_completely: z.boolean().optional(),
+    output_bytes: z.number().int().nonnegative().optional(),
+    output_lines: z.number().int().nonnegative().optional(),
+    output_sha256: z.string().optional(),
+    preview_bytes: z.number().int().nonnegative().optional(),
+    preview_lines: z.number().int().nonnegative().optional(),
+    preview_ranges: z.array(z.object({
+      kind: z.enum(["full", "head", "tail"]),
+      start_byte: z.number().int().nonnegative(),
+      end_byte: z.number().int().nonnegative(),
+    })).optional(),
+    stdout_stderr_merged: z.boolean().optional(),
+    expires_at: z.string().optional(),
+    retrieval_available: z.boolean().optional(),
+
   });
 }
 
 function processToolResponse(snapshot: ProcessSnapshot) {
-  const result = processResult(snapshot);
+  const stored = snapshot.storedOutput;
+  const metadata = stored ? {
+    output_id: stored.record.outputId,
+    output_stored_completely: stored.record.storedComplete,
+    output_bytes: stored.record.bytes,
+    output_lines: stored.record.lines,
+    output_sha256: stored.record.sha256,
+    preview_bytes: stored.preview.bytes,
+    preview_lines: stored.preview.lines,
+    preview_ranges: stored.preview.ranges.map(range => ({
+      kind: range.kind, start_byte: range.startByte, end_byte: range.endByte,
+    })),
+    stdout_stderr_merged: true,
+    expires_at: stored.record.expiresAt,
+    retrieval_available: stored.record.storedBytes > 0,
+  } : snapshot.captureFailed ? { output_stored_completely: false, retrieval_available: false } : {};
+  const result = processResult(snapshot) + (stored
+    ? `\nOutput ID: ${stored.record.outputId} (cumulative output; ${stored.record.bytes} bytes, ${stored.record.lines} lines; SHA-256: ${stored.record.sha256}; complete: ${stored.record.storedComplete}). Use targeted read_output or search_output.`
+    : snapshot.captureFailed ? "\nComplete output capture failed; retrieval unavailable." : "");
   const content = [textBlock(result)];
 
   return {
@@ -75,6 +109,7 @@ function processToolResponse(snapshot: ProcessSnapshot) {
       signal: snapshot.signal,
       wall_time_ms: snapshot.wallTimeMs,
       output_truncated: snapshot.outputTruncated,
+      ...metadata,
     },
   };
 }
@@ -152,7 +187,7 @@ function registerCodexProcessTools(context: ToolRegistrationContext): void {
     {
       title: "Execute command",
       description:
-        "Run a shell command in a workspace with the user's local permissions. Returns the result when it exits during the yield window, otherwise returns a session_id for write_stdin.",
+        "Run a shell command in a workspace with the user's local permissions. Returns the result when it exits during the yield window, otherwise returns a session_id for write_stdin. Output metadata and preview describe cumulative command output.",
       inputSchema: {
         workspace_id: z.string().describe(workspaceIdDescription),
         cmd: z.string().min(1).describe("Shell command to execute."),
@@ -260,7 +295,7 @@ function registerCodexProcessTools(context: ToolRegistrationContext): void {
     {
       title: "Write to process",
       description:
-        "Poll or write characters to a process returned by exec_command. Omit chars or pass an empty string to poll. Pass \\u0003 to send Ctrl-C.",
+        "Poll or write characters to a process returned by exec_command. Omit chars or pass an empty string to poll. Pass \\u0003 to send Ctrl-C. Output metadata and preview describe cumulative command output.",
       inputSchema: {
         workspace_id: z
           .string()
