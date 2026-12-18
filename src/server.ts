@@ -48,7 +48,6 @@ import { formatPathForPrompt } from "./skills.js";
 import { createWorkspaceStore } from "./workspace-store.js";
 import { formatAgentsPath, WorkspaceRegistry } from "./workspaces.js";
 import { summarizeLocalAgentProfile } from "./local-agent-profiles.js";
-import { toolResultReceipt } from "./tool-result.js";
 import { captureBashOutput } from "./bounded-output.js";
 import {
   DEFAULT_RETRIEVAL_BYTES,
@@ -341,10 +340,6 @@ function contentText(content: ToolContent[]): string {
     .join("\n");
 }
 
-function contentReceipt(content: ToolContent[]): string {
-  return toolResultReceipt(contentText(content));
-}
-
 function toolErrorPreview(content: ToolContent[]): string | undefined {
   const text = contentText(content).replace(/\s+/g, " ").trim();
   if (!text) return undefined;
@@ -552,7 +547,7 @@ function processToolResponse(
       },
     },
     structuredContent: {
-      result: toolResultReceipt(result),
+      result,
       sessionId: snapshot.sessionId,
       running: snapshot.running,
       exitCode: snapshot.exitCode,
@@ -983,7 +978,7 @@ function createMcpServer(
         return {
           content: [textBlock(result)],
           structuredContent: {
-            result: toolResultReceipt(result),
+            result,
             outputId,
             mode: "bytes" as const,
             startByte: range.startByte,
@@ -1013,7 +1008,7 @@ function createMcpServer(
       return {
         content: [textBlock(result)],
         structuredContent: {
-          result: toolResultReceipt(result),
+          result,
           outputId,
           mode: "lines" as const,
           startLine: range.startLine,
@@ -1090,7 +1085,7 @@ function createMcpServer(
       return {
         content: [textBlock(result)],
         structuredContent: {
-          result: toolResultReceipt(result),
+          result,
           outputId,
           query,
           matchCount: search.matches.length,
@@ -1198,7 +1193,7 @@ function createMcpServer(
           },
         },
         structuredContent: {
-          result: contentReceipt(response.content),
+          result: contentText(response.content),
         },
       };
     },
@@ -1569,7 +1564,7 @@ function createMcpServer(
             },
           },
           structuredContent: {
-            result: contentReceipt(response.content),
+            result: contentText(response.content),
           },
         };
       },
@@ -1639,7 +1634,7 @@ function createMcpServer(
             },
           },
           structuredContent: {
-            result: contentReceipt(response.content),
+            result: contentText(response.content),
           },
         };
       },
@@ -1705,7 +1700,7 @@ function createMcpServer(
             },
           },
           structuredContent: {
-            result: contentReceipt(response.content),
+            result: contentText(response.content),
           },
         };
       },
@@ -1824,7 +1819,7 @@ function createMcpServer(
           },
         },
         structuredContent: {
-          result: contentReceipt(response.content),
+          result: contentText(response.content),
           ...captured.metadata,
         },
       };

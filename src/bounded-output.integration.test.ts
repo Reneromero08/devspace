@@ -151,12 +151,16 @@ try {
     ),
     ["head", "tail"],
   );
-  const receipt = String(bash.structuredContent?.result ?? "");
-  assert.match(receipt, /^Returned tool output is provided in content/);
-  assert.doesNotMatch(receipt, /BEGIN_LARGE_OUTPUT|END_LARGE_OUTPUT|LINE_00001/);
+  const structuredResult = String(bash.structuredContent?.result ?? "");
+  assert.match(structuredResult, /BEGIN_LARGE_OUTPUT/);
+  assert.match(structuredResult, /END_LARGE_OUTPUT/);
+  assert.match(structuredResult, /Output ID: out_/);
+  assert.match(structuredResult, /Complete output stored: true/);
+  assert.doesNotMatch(structuredResult, /LINE_05000_PAYLOAD/);
+  assert.ok(Buffer.byteLength(structuredResult, "utf8") < 5 * 1024);
   assert.doesNotMatch(
     JSON.stringify(bash.structuredContent),
-    /BEGIN_LARGE_OUTPUT|END_LARGE_OUTPUT|LINE_00001_PAYLOAD/,
+    /LINE_05000_PAYLOAD/,
   );
 
   const outputId = String(bash.structuredContent?.outputId ?? "");
