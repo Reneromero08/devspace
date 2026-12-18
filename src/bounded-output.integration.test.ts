@@ -348,8 +348,17 @@ await codex.connect(ct);
 try {
   const call = async (name: string, arguments_: Record<string, unknown>) =>
     await codex.callTool({ name, arguments: arguments_ }) as ToolResult;
+  const listed = await codex.listTools();
+  const execSchema = listed.tools.find(t => t.name === "exec_command")!;
+  assert.match(JSON.stringify(execSchema.outputSchema), /output_sha256/);
+  assert.match(execSchema.description ?? "", /previous poll/);
   const opened = await call("open_workspace", { path: workspaceRoot });
   const workspace_id = String(opened.structuredContent?.workspace_id);
+  const invalid = await call("read_output", { workspace_id, output_id: "invalid" });
+  assert.equal(invalid.isError, true);
+  assert.match(resultText(invalid), /Invalid outputId/);
+  console.log("DIRECT_MCP_SCHEMA:", execSchema.description);
+  console.log("DIRECT_MCP_ERROR:", resultText(invalid));
   const expected = Array.from({ length: 1000 }, (_, i) => `LINE_${i} payload\n`).join("");
   const command = "awk 'BEGIN {for(i=0;i<1000;i++) printf \"LINE_%d payload\\n\",i}'";
   for (const exit of [0, 7]) {

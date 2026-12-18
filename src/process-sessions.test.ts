@@ -323,3 +323,37 @@ function createManager(t: TestContext): ProcessSessionManager {
 
   return manager;
 }
+
+
+test("raw process bytes and capture faults preserve process status", async (t) => {
+  const { OutputStore } = await import("./output-store.js");
+  const { createHash } = await import("node:crypto");
+  const root = mkdtempSync(join(tmpdir(), "devspace-raw-test-"));
+  const store = new OutputStore({ root });
+  const manager = new ProcessSessionManager({ outputStore: store });
+  t.after(() => manager.shutdown());
+  const raw = Buffer.from([255, 254, 65, 10]);
+  const result = await manager.start({ workspaceId: "a", cwd: process.cwd(),
+    command: `${node} -e "process.stdout.write(Buffer.from([255,254,65,10]))"` });
+  assert.equal(result.storedOutput?.record.bytes, 4);
+  assert.equal(result.storedOutput?.record.sha256, createHash("sha256").update(raw).digest("hex"));
+  assert.deepEqual(readFileSync(store.logPath(result.storedOutput!.record.outputId)), raw);
+  for (const phase of ["create", "append", "snapshot", "preview"] as const) {
+    const broken = new OutputStore({ root: join(root, phase) });
+    const original = broken.createProcessCapture.bind(broken);
+    broken.createProcessCapture = (workspace) => {
+      if (phase === "create") throw new Error("injected");
+      const capture = original(workspace);
+      if (phase === "append") capture.append = () => { throw new Error("injected"); };
+      if (phase === "snapshot") capture.snapshot = () => { throw new Error("injected"); };
+      return capture;
+    };
+    if (phase === "preview") broken.preview = () => { throw new Error("injected"); };
+    const m = new ProcessSessionManager({ outputStore: broken });
+    const response = await m.start({ workspaceId: "a", cwd: process.cwd(), command: "echo fault; exit 7" });
+    assert.equal(response.exitCode, 7);
+    assert.equal(response.captureFailed, true);
+    assert.match(response.output, /fault/);
+    m.shutdown();
+  }
+});

@@ -201,7 +201,8 @@ function writeAll(descriptor: number, buffer: Buffer): void {
 
 export class OutputStore {
   readonly root: string;
-  private readonly activeCaptures = new Set<string>();
+  private accountedBytes = 0;
+  private readonly activeCaptures = new Map<string, () => StoredOutputRecord>();
   private readonly clock: () => Date;
   private readonly retentionMs: number;
   private readonly maxStoredBytes: number;
@@ -220,6 +221,7 @@ export class OutputStore {
     }
     chmodSync(this.root, 0o700);
     this.cleanupExpired();
+    this.accountedBytes = this.currentStoredBytes();
   }
 
   /** Capture merged process output incrementally, before any preview truncation. */
@@ -248,18 +250,18 @@ export class OutputStore {
     };
 
     return {
-      finish: () => { this.activeCaptures.delete(outputId); },
-      append: (output: string) => {
+      finish: () => { try { if (allocated) snapshot(); } finally { this.activeCaptures.delete(outputId); } },
+      append: (output: string | Buffer) => {
         if (!output) return;
         if (!allocated) {
           writePrivateFile(path, "");
           allocated = true;
-          this.activeCaptures.add(outputId);
+          this.activeCaptures.set(outputId, snapshot);
         }
-        const chunk = Buffer.from(output, "utf8");
+        const chunk = typeof output === "string" ? Buffer.from(output, "utf8") : output;
         const capacity = storedBytes === bytes ? Math.max(0, Math.min(
           this.maxStoredBytes - storedBytes,
-          this.maxTotalBytes - this.currentStoredBytes(),
+          this.maxTotalBytes - this.accountedBytes,
         )) : 0;
         if (capacity > 0) {
           const descriptor = openSync(path, constants.O_WRONLY | constants.O_APPEND | (constants.O_NOFOLLOW ?? 0));
@@ -267,6 +269,7 @@ export class OutputStore {
             const retained = chunk.subarray(0, capacity);
             writeAll(descriptor, retained);
             storedBytes += retained.length;
+            this.accountedBytes += retained.length;
           } finally {
             closeSync(descriptor);
           }
@@ -275,7 +278,6 @@ export class OutputStore {
         bytes += chunk.length;
         for (const byte of chunk) if (byte === 0x0a) newlines++;
         lastByte = chunk.at(-1);
-        snapshot();
       },
       snapshot: () => allocated ? snapshot() : undefined,
     };
@@ -294,7 +296,7 @@ export class OutputStore {
         0,
         Math.min(
           this.maxStoredBytes,
-          this.maxTotalBytes - this.currentStoredBytes(),
+          this.maxTotalBytes - this.accountedBytes,
         ),
       );
       const targetPath = this.logPath(outputId);
@@ -332,6 +334,7 @@ export class OutputStore {
             const storedChunk = chunk.subarray(0, Math.min(remaining, chunk.length));
             writeAll(targetDescriptor, storedChunk);
             storedBytes += storedChunk.length;
+            this.accountedBytes += storedChunk.length;
           }
           bytes += bytesRead;
         }
@@ -344,6 +347,7 @@ export class OutputStore {
           throw new Error("Pi output changed while it was being captured.");
         }
       } catch (error) {
+        this.accountedBytes -= storedBytes;
         rmSync(targetPath, { force: true });
         throw error;
       } finally {
@@ -374,7 +378,7 @@ export class OutputStore {
 
   get(outputId: string, workspaceId: string): StoredOutputRecord {
     validateOutputId(outputId);
-    const record = this.readRecord(outputId);
+    const record = this.activeCaptures.get(outputId)?.() ?? this.readRecord(outputId);
     if (record.outputId !== outputId) throw new Error("Stored output metadata mismatch.");
     if (record.workspaceId !== workspaceId) {
       throw new Error("Output does not belong to this workspace.");
@@ -410,33 +414,35 @@ export class OutputStore {
       throw new Error(`maxBytes cannot exceed ${MAX_RETRIEVAL_BYTES}.`);
     }
     const record = this.get(outputId, workspaceId);
-    const lines = this.storedText(record).split("\n");
-    if (lines.at(-1) === "") lines.pop();
-    startLine = Math.min(startLine, lines.length + 1);
     const selected: string[] = [];
     let returnedBytes = 0;
-    for (
-      let index = startLine - 1;
-      index < lines.length && selected.length < requestedLines;
-      index += 1
-    ) {
-      const line = lines[index] ?? "";
-      const candidateBytes = Buffer.byteLength(line, "utf8") +
-        (selected.length > 0 ? 1 : 0);
-      if (returnedBytes + candidateBytes > requestedBytes) break;
-      selected.push(line);
-      returnedBytes += candidateBytes;
+    let totalLines = 0;
+    let nextByte: number | undefined;
+    let more = false;
+    for (const line of this.lineRanges(record)) {
+      totalLines++;
+      if (totalLines < startLine) continue;
+      const remaining = requestedBytes - returnedBytes - (selected.length ? 1 : 0);
+      if (selected.length >= requestedLines || line.end - line.start > remaining) {
+        more = true;
+        if (!selected.length) nextByte = line.start;
+        break;
+      }
+      const value = this.readSlice(record, line.start, line.end - line.start).toString("utf8");
+      const size = Buffer.byteLength(value) + (selected.length ? 1 : 0);
+      if (size > requestedBytes - returnedBytes) {
+        more = true;
+        if (!selected.length) nextByte = line.start;
+        break;
+      }
+      selected.push(value);
+      returnedBytes += size;
     }
-    const blocked = selected.length === 0 && startLine <= lines.length;
-    const nextByte = blocked ? Buffer.byteLength(lines.slice(0, startLine - 1).join("\n"), "utf8") + (startLine > 1 ? 1 : 0) : undefined;
-    const endLine = selected.length === 0
-      ? Math.min(startLine - 1, lines.length)
-      : startLine + selected.length - 1;
-    const reachedEnd = endLine >= lines.length;
-    const complete =
-      record.storedComplete &&
-      startLine === 1 &&
-      reachedEnd;
+    if (!more) startLine = Math.min(startLine, totalLines + 1);
+    const blocked = nextByte !== undefined;
+    const endLine = startLine + selected.length - 1;
+    const reachedEnd = !more;
+    const complete = record.storedComplete && startLine === 1 && reachedEnd;
     return {
       record,
       text: selected.join("\n"),
@@ -469,8 +475,14 @@ export class OutputStore {
       throw new Error(`maxBytes cannot exceed ${MAX_RETRIEVAL_BYTES}.`);
     }
     const record = this.get(outputId, workspaceId);
-    const stored = privateRegularFile(this.logPath(record.outputId));
-    let actualStart = Math.min(startByte, stored.length);
+    const base = Math.min(startByte, record.storedBytes);
+    const descriptor = openSync(this.logPath(record.outputId), constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+    let stored: Buffer;
+    try {
+      const buffer = Buffer.alloc(Math.min(requestedBytes + 8, record.storedBytes - base));
+      stored = buffer.subarray(0, readSync(descriptor, buffer, 0, buffer.length, base));
+    } finally { closeSync(descriptor); }
+    let actualStart = 0;
     while (
       actualStart < stored.length &&
       isUtf8Continuation(stored[actualStart])
@@ -491,18 +503,18 @@ export class OutputStore {
       );
     }
     const returned = stored.subarray(actualStart, endByte);
-    const reachedEnd = endByte >= stored.length;
+    const reachedEnd = base + endByte >= record.storedBytes;
     const complete =
       record.storedComplete &&
-      actualStart === 0 &&
+      base + actualStart === 0 &&
       reachedEnd;
     return {
       record,
       text: returned.toString("utf8"),
-      startByte: actualStart,
-      endByte,
+      startByte: base + actualStart,
+      endByte: base + endByte,
       returnedBytes: returned.length,
-      nextByte: reachedEnd ? undefined : endByte,
+      nextByte: reachedEnd ? undefined : base + endByte,
       reachedEnd,
       limited: !complete,
       complete,
@@ -532,40 +544,32 @@ export class OutputStore {
       throw new Error(`maxBytes cannot exceed ${MAX_RETRIEVAL_BYTES}.`);
     }
     const record = this.get(outputId, workspaceId);
-    const lines = this.storedText(record).split("\n");
-    if (lines.at(-1) === "") lines.pop();
     const matches: OutputSearchMatch[] = [];
     let returnedBytes = 0;
     let limited = !record.storedComplete;
-    for (let index = 0; index < lines.length; index += 1) {
-      const line = lines[index] ?? "";
-      if (!line.includes(query)) continue;
-      const prefix = `${index + 1}:`;
-      const remaining = requestedBytes - returnedBytes - (matches.length > 0 ? 1 : 0) - Buffer.byteLength(prefix);
-      const matchIndex = line.indexOf(query);
-      const matchByte = Buffer.byteLength(line.slice(0, matchIndex));
-      let excerpt = line;
-      const shortened = Buffer.byteLength(line) > remaining;
-      if (shortened) {
-        limited = true;
-        const bytes = Buffer.from(line);
-        let end = Math.min(bytes.length, matchByte + Math.max(0, remaining));
-        while (end > matchByte && isUtf8Continuation(bytes[end])) end--;
-        excerpt = bytes.subarray(matchByte, end).toString("utf8");
-        if (!excerpt) break;
+    const needle = Buffer.from(query);
+    let number = 0;
+    for (const line of this.lineRanges(record)) {
+      number++;
+      let match = -1;
+      for (let offset = line.start; offset < line.end; offset += 65536) {
+        const chunk = this.readSlice(record, offset, Math.min(65536 + needle.length - 1, line.end - offset));
+        const found = chunk.indexOf(needle);
+        if (found >= 0) { match = offset + found; break; }
       }
-      const rendered = prefix + excerpt;
-      const candidateBytes = Buffer.byteLength(rendered, "utf8") +
-        (matches.length > 0 ? 1 : 0);
-      if (
-        matches.length >= requestedMatches ||
-        returnedBytes + candidateBytes > requestedBytes
-      ) {
-        limited = true;
-        break;
-      }
-      matches.push({ line: index + 1, text: excerpt, ...(shortened ? { matchByte, shortened } : {}) });
-      returnedBytes += candidateBytes;
+      if (match < 0) continue;
+      const prefix = `${number}:`;
+      const remaining = requestedBytes - returnedBytes - (matches.length ? 1 : 0) - Buffer.byteLength(prefix);
+      if (matches.length >= requestedMatches || remaining < 1) { limited = true; break; }
+      const shortened = line.end - line.start > remaining;
+      const start = shortened ? match : line.start;
+      const bytes = this.readSlice(record, start, Math.min(remaining, line.end - start));
+      let excerpt = bytes.toString("utf8");
+      while (Buffer.byteLength(excerpt) > remaining) excerpt = Array.from(excerpt).slice(0, -1).join("");
+      if (!excerpt) { limited = true; break; }
+      matches.push({ line: number, text: excerpt, ...(shortened ? { matchByte: match - line.start, shortened } : {}) });
+      returnedBytes += Buffer.byteLength(prefix + excerpt) + (matches.length > 1 ? 1 : 0);
+      if (shortened) limited = true;
     }
     return { record, query, matches, returnedBytes, limited };
   }
@@ -584,22 +588,13 @@ export class OutputStore {
         `Preview bytes must be between 1 and ${DEFAULT_OUTPUT_PREVIEW_BYTES}.`,
       );
     }
-    const stored = privateRegularFile(this.logPath(record.outputId)).subarray(startByte);
-    if (
-      stored.length <= maxBytes &&
-      lineCount(stored.toString("utf8")) <= DEFAULT_OUTPUT_PREVIEW_LINES
-    ) {
+    const length = Math.max(0, record.storedBytes - startByte);
+    const stored = this.readSlice(record, startByte, Math.min(length, maxBytes));
+    if (length <= maxBytes && Buffer.byteLength(stored.toString("utf8")) <= maxBytes &&
+        lineCount(stored.toString("utf8")) <= DEFAULT_OUTPUT_PREVIEW_LINES) {
       const text = stored.toString("utf8");
-      return {
-        text,
-        bytes: stored.length,
-        lines: lineCount(text),
-        ranges: [{
-          kind: record.storedComplete ? "full" : "head",
-          startByte,
-          endByte: startByte + stored.length,
-        }],
-      };
+      return { text, bytes: Buffer.byteLength(text), lines: lineCount(text),
+        ranges: [{ kind: record.storedComplete ? "full" : "head", startByte, endByte: startByte + length }] };
     }
     const marker = Buffer.from(
       "\n... DevSpace bounded preview; use read_output or search_output ...\n",
@@ -619,24 +614,17 @@ export class OutputStore {
       if (boundary >= 0) headEnd = boundary + 1;
     }
     while (headEnd > 0 && isUtf8Continuation(stored[headEnd])) headEnd -= 1;
-    let tailStart = Math.max(
-      stored.length - tailBudget,
-      tailStartForLines(stored, linesPerSide),
-    );
-    if (tailStart > 0 && stored[tailStart - 1] !== 0x0a) {
-      const boundary = stored.indexOf(0x0a, tailStart);
-      if (boundary >= 0 && boundary + 1 < stored.length) tailStart = boundary + 1;
+    const tail = this.readSlice(record, startByte + Math.max(0, length - tailBudget), Math.min(length, tailBudget));
+    let tailStart = tailStartForLines(tail, linesPerSide);
+    if (tailStart === 0 && length > tail.length) {
+      const boundary = tail.indexOf(0x0a);
+      if (boundary >= 0 && boundary + 1 < tail.length) tailStart = boundary + 1;
     }
-    while (
-      tailStart < stored.length &&
-      isUtf8Continuation(stored[tailStart])
-    ) {
-      tailStart += 1;
-    }
+    while (tailStart < tail.length && isUtf8Continuation(tail[tailStart])) tailStart++;
     const rendered = Buffer.concat([
       stored.subarray(0, headEnd),
       marker,
-      stored.subarray(tailStart),
+      tail.subarray(tailStart),
     ]);
     const text = rendered.toString("utf8");
     return {
@@ -645,7 +633,7 @@ export class OutputStore {
       lines: lineCount(text),
       ranges: [
         { kind: "head", startByte, endByte: startByte + headEnd },
-        { kind: "tail", startByte: startByte + tailStart, endByte: startByte + stored.length },
+        { kind: "tail", startByte: startByte + length - tail.length + tailStart, endByte: startByte + length },
       ],
     };
   }
@@ -709,8 +697,30 @@ export class OutputStore {
     return descriptor;
   }
 
-  private storedText(record: StoredOutputRecord): string {
-    return privateRegularFile(this.logPath(record.outputId)).toString("utf8");
+  private readSlice(record: StoredOutputRecord, offset: number, length: number): Buffer {
+    const fd = openSync(this.logPath(record.outputId), constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+    try {
+      const buffer = Buffer.alloc(length);
+      let count = 0;
+      while (count < length) {
+        const n = readSync(fd, buffer, count, length - count, offset + count);
+        if (!n) break;
+        count += n;
+      }
+      return buffer.subarray(0, count);
+    } finally { closeSync(fd); }
+  }
+
+  private *lineRanges(record: StoredOutputRecord): Generator<{ start: number; end: number }> {
+    let start = 0;
+    for (let offset = 0; offset < record.storedBytes; offset += 65536) {
+      const chunk = this.readSlice(record, offset, Math.min(65536, record.storedBytes - offset));
+      for (let index = chunk.indexOf(10); index >= 0; index = chunk.indexOf(10, index + 1)) {
+        yield { start, end: offset + index };
+        start = offset + index + 1;
+      }
+    }
+    if (start < record.storedBytes) yield { start, end: record.storedBytes };
   }
 
   private assertStoredLog(record: StoredOutputRecord): void {
@@ -770,6 +780,7 @@ export class OutputStore {
   private remove(outputId: string): void {
     validateOutputId(outputId);
     rmSync(this.metadataPath(outputId), { force: true });
+    try { this.accountedBytes = Math.max(0, this.accountedBytes - lstatSync(this.logPath(outputId)).size); } catch {}
     rmSync(this.logPath(outputId), { force: true });
   }
 }

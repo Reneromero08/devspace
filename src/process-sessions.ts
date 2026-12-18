@@ -1,3 +1,4 @@
+import { StringDecoder } from "node:string_decoder";
 import { DEFAULT_OUTPUT_PREVIEW_BYTES, type OutputStore, type StoredOutputRecord, type OutputPreview } from "./output-store.js";
 import { optionalFields } from "./json-value.js";
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -326,13 +327,14 @@ export class ProcessSessionManager {
 
     if (owner?.isTerminated) throw new Error("The caller that owns this command was stopped.");
     const session = this.createSession(input);
+    try { session.capture = this.outputStore?.createProcessCapture(input.workspaceId); } catch { session.captureFailed = true; }
     this.sessions.set(session.id, session);
 
     try {
       if (input.tty && process.platform !== "win32") await this.startPty(session, input);
       else this.startPipe(session, input);
     } catch (error) {
-      session.capture?.finish();
+      try { session.capture?.finish(); } catch { session.captureFailed = true; session.capture = undefined; }
       this.sessions.delete(session.id);
       throw error;
     }
@@ -436,7 +438,7 @@ export class ProcessSessionManager {
       rows: terminalSize(input.rows, DEFAULT_ROWS),
       buffer: new HeadTailBuffer(this.maxBufferCharacters),
       previewOffset: 0,
-      capture: this.outputStore?.createProcessCapture(input.workspaceId),
+
       running: true,
       exitPromise,
       resolveExit,
@@ -464,8 +466,14 @@ export class ProcessSessionManager {
       kill: (signal = "SIGTERM") => terminateProcessTree(child, signal, detached),
       resize: input.tty ? () => undefined : undefined,
     };
-    child.stdout.setEncoding("utf8").on("data", (data: string) => this.append(session, data));
-    child.stderr.setEncoding("utf8").on("data", (data: string) => this.append(session, data));
+    for (const stream of [child.stdout, child.stderr]) {
+      const decoder = new StringDecoder("utf8");
+      stream.on("data", (data: Buffer) => {
+        this.capture(session, data);
+        session.buffer.append(decoder.write(data));
+      });
+      stream.on("end", () => session.buffer.append(decoder.end()));
+    }
     child.on("error", (error) => this.append(session, `${error.message}\n`));
     child.on("close", (code, signal) => this.finish(session, code ?? undefined, signal ?? undefined));
   }
@@ -509,7 +517,7 @@ export class ProcessSessionManager {
     session.running = false;
     session.exitCode = exitCode;
     session.signal = signal;
-    session.capture?.finish();
+    try { session.capture?.finish(); } catch { session.captureFailed = true; session.capture = undefined; }
     session.resolveExit();
     session.cleanupTimer = setTimeout(
       () => this.sessions.delete(session.id),
@@ -519,14 +527,18 @@ export class ProcessSessionManager {
   }
 
   private append(session: ProcessSession, output: string): void {
+    this.capture(session, output);
+    session.buffer.append(output);
+  }
+
+  private capture(session: ProcessSession, output: string | Buffer): void {
     try {
       session.capture?.append(output);
     } catch {
-      session.capture?.finish();
+      try { session.capture?.finish(); } catch { session.captureFailed = true; session.capture = undefined; }
       session.capture = undefined;
       session.captureFailed = true;
     }
-    session.buffer.append(output);
   }
 
   private consume(session: ProcessSession, maxOutputTokens?: number): ProcessSnapshot {
@@ -534,9 +546,18 @@ export class ProcessSessionManager {
     const maxCharacters = Math.max(1, limit * 4);
     const buffered = session.buffer.drain(maxCharacters);
 
-    const record = session.capture?.snapshot();
-    const preview = record && this.outputStore?.preview(record, Math.min(maxCharacters, DEFAULT_OUTPUT_PREVIEW_BYTES), session.previewOffset);
-    if (record) session.previewOffset = record.storedBytes;
+    let record: StoredOutputRecord | undefined;
+    let preview: OutputPreview | undefined;
+    try {
+      record = session.capture?.snapshot();
+      preview = record && this.outputStore?.preview(record, Math.min(maxCharacters, DEFAULT_OUTPUT_PREVIEW_BYTES), session.previewOffset);
+      if (record) session.previewOffset = record.storedBytes;
+    } catch {
+      try { session.capture?.finish(); } catch { session.captureFailed = true; session.capture = undefined; }
+      session.capture = undefined;
+      session.captureFailed = true;
+      record = undefined;
+    }
     const storedOutput = record && preview ? { record, preview } : undefined;
     return {
       storedOutput,
