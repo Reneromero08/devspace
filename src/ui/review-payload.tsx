@@ -1,10 +1,14 @@
+import { isJsonNumber } from "../json-value.js";
 import { useMemo, useState } from "react";
 import { createRoot } from "react-dom/client";
-import { parsePatchFiles, type FileDiffMetadata, type FileDiffOptions } from "@pierre/diffs";
-import { FileDiff } from "@pierre/diffs/react";
 import type { HostContext, ToolResultCard } from "./card-types.js";
-
-type ThemeType = "light" | "dark";
+import {
+  parseReviewFiles,
+  ReviewDiffFile,
+  ReviewFileDiff,
+  reviewFileKey,
+  type ReviewThemeType,
+} from "./review-diff.js";
 
 interface PayloadRendererOptions {
   card: ToolResultCard;
@@ -42,92 +46,60 @@ function ReviewPayload({
   visibleFileCount,
 }: PayloadRendererOptions) {
   const patch = card.payload?.patch;
-  const themeType: ThemeType = hostContext?.theme === "light" ? "light" : "dark";
-  const files = useMemo(() => parseFiles(patch), [patch]);
-  const visibleFiles = typeof visibleFileCount === "number"
+  const themeType: ReviewThemeType = hostContext?.theme === "light" ? "light" : "dark";
+  const files = useMemo(() => parseReviewFiles(patch), [patch]);
+
+  const visibleFiles = isJsonNumber(visibleFileCount)
     ? files.slice(0, visibleFileCount)
     : files;
+
   const [openFiles, setOpenFiles] = useState(() => new Set<string>());
 
   if (errorMessage) return <StatusLine message={errorMessage} tone="error" />;
+
   if (!patch) return <StatusLine message="Diff payload is not available." />;
+
   if (files.length === 0) return <StatusLine message="No diff hunks to review." />;
 
-  const options = diffOptions(themeType);
+  if (files.length === 1) {
+    return (
+      <div className="review-single-file">
+        <ReviewFileDiff fileDiff={files[0]!} themeType={themeType} />
+      </div>
+    );
+  }
 
   return (
-    <div className="review-diff">
+    <div className="review-diff pretty-scrollbar">
       <div className="review-diff-files">
         {visibleFiles.map((fileDiff, index) => {
-          const key = fileDiff.cacheKey ?? `${fileDiff.prevName ?? ""}->${fileDiff.name}-${index}`;
-          const stats = diffStats(fileDiff);
-          const isOpen = openFiles.has(key);
+          const key = reviewFileKey(fileDiff, index);
 
           return (
-            <div className="review-diff-file" key={key}>
-              <button
-                type="button"
-                className="review-diff-file-header"
-                aria-expanded={isOpen}
-                onClick={() => {
-                  const next = new Set(openFiles);
-                  if (next.has(key)) {
-                    next.delete(key);
-                  } else {
-                    next.add(key);
-                  }
-                  setOpenFiles(next);
-                }}
-              >
-                <span className="review-diff-file-name">{fileDiff.name}</span>
-                <span className="review-diff-file-stats">
-                  <span className="add">+{stats.additions}</span>
-                  <span className="remove">-{stats.removals}</span>
-                </span>
-              </button>
-              {isOpen ? (
-                <FileDiff fileDiff={fileDiff} options={options} className="pierre-diff" />
-              ) : null}
-            </div>
+            <ReviewDiffFile
+              key={key}
+              fileDiff={fileDiff}
+              index={index}
+              files={card.files ?? []}
+              themeType={themeType}
+              open={openFiles.has(key)}
+              onToggle={() => {
+                const next = new Set(openFiles);
+
+                if (next.has(key)) {
+                  next.delete(key);
+                } else {
+                  next.add(key);
+                }
+
+                setOpenFiles(next);
+              }}
+            />
           );
         })}
       </div>
     </div>
   );
-}
-
-function parseFiles(patch: string | undefined): FileDiffMetadata[] {
-  if (!patch) return [];
-  return parsePatchFiles(patch, "review", true).flatMap((parsedPatch) => parsedPatch.files);
-}
-
-function diffStats(fileDiff: FileDiffMetadata): { additions: number; removals: number } {
-  return fileDiff.hunks.reduce(
-    (stats, hunk) => ({
-      additions: stats.additions + hunk.additionLines,
-      removals: stats.removals + hunk.deletionLines,
-    }),
-    { additions: 0, removals: 0 },
-  );
-}
-
-function diffOptions(themeType: ThemeType): FileDiffOptions<undefined> {
-  return {
-    theme: {
-      light: "pierre-light",
-      dark: "pierre-dark",
-    },
-    themeType,
-    diffStyle: "unified",
-    diffIndicators: "bars",
-    hunkSeparators: "line-info",
-    lineDiffType: "word-alt",
-    overflow: "scroll",
-    collapsedContextThreshold: 4,
-    expansionLineCount: 20,
-    stickyHeader: false,
-    disableFileHeader: true,
-  };
 }
 
 function StatusLine({
