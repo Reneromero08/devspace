@@ -3,7 +3,7 @@ import { DEFAULT_OUTPUT_PREVIEW_BYTES, type OutputStore, type StoredOutputRecord
 import { optionalFields } from "./json-value.js";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { spawn } from "node:child_process";
-import { resolveShellCommand, terminateProcessTree } from "./process-platform.js";
+import { assertPtySupported, resolveShellCommand, terminateProcessTree } from "./process-platform.js";
 
 const DEFAULT_EXEC_YIELD_MS = 10_000;
 const DEFAULT_INTERACTIVE_YIELD_MS = 250;
@@ -323,6 +323,7 @@ export class ProcessSessionManager {
   }
 
   async start(input: StartCommandInput): Promise<ProcessSnapshot> {
+    assertPtySupported(input.tty);
     const owner = this.owners.getStore();
 
     if (owner?.isTerminated) throw new Error("The caller that owns this command was stopped.");
@@ -331,7 +332,7 @@ export class ProcessSessionManager {
     this.sessions.set(session.id, session);
 
     try {
-      if (input.tty && process.platform !== "win32") await this.startPty(session, input);
+      if (input.tty) await this.startPty(session, input);
       else this.startPipe(session, input);
     } catch (error) {
       try { session.capture?.finish(); } catch { session.captureFailed = true; session.capture = undefined; }
@@ -464,7 +465,7 @@ export class ProcessSessionManager {
     session.process = {
       write: (data) => child.stdin.write(data),
       kill: (signal = "SIGTERM") => terminateProcessTree(child, signal, detached),
-      resize: input.tty ? () => undefined : undefined,
+      resize: undefined,
     };
     for (const stream of [child.stdout, child.stderr]) {
       const decoder = new StringDecoder("utf8");

@@ -804,6 +804,8 @@ function registerMcpSurface(
           .describe(`Maximum lines to return. Default ${DEFAULT_RETRIEVAL_LINES}; hard maximum ${MAX_RETRIEVAL_LINES}. Excessive requests are rejected.`),
         start_byte: z.number().int().nonnegative().optional()
           .describe("Zero-indexed raw byte offset. When present, byte mode is used."),
+        encoding: z.enum(["utf8", "base64"]).default("utf8")
+          .describe("Base64 returns exact raw bytes in byte mode; max_bytes bounds encoded text, returned_bytes counts raw bytes."),
         max_bytes: z.number().int().min(4).max(MAX_RETRIEVAL_BYTES)
           .default(DEFAULT_RETRIEVAL_BYTES)
           .describe(`Maximum UTF-8 bytes in either mode. Default ${DEFAULT_RETRIEVAL_BYTES}; hard maximum ${MAX_RETRIEVAL_BYTES}; minimum 4. Excessive requests are rejected.`),
@@ -811,6 +813,7 @@ function registerMcpSurface(
       outputSchema: resultOutputSchema({
         output_id: z.string(),
         mode: z.enum(["lines", "bytes"]),
+        encoding: z.enum(["utf8", "base64"]).optional(),
         start_line: z.number().int().positive().optional(),
         end_line: z.number().int().nonnegative().optional(),
         returned_lines: z.number().int().nonnegative().optional(),
@@ -839,23 +842,26 @@ function registerMcpSurface(
       start_line = 1,
       max_lines = DEFAULT_RETRIEVAL_LINES,
       start_byte,
+      encoding = "utf8",
       max_bytes = DEFAULT_RETRIEVAL_BYTES,
     }) => {
       await workspaces.getWorkspace(workspace_id);
-      if (start_byte !== undefined) {
+      if (start_byte !== undefined || encoding === "base64") {
         const range = outputStore.readBytes(
           output_id,
           workspace_id,
-          start_byte,
+          start_byte ?? 0,
           max_bytes,
+          encoding,
         );
-        const result = range.text || "(no output in requested byte range)";
+        const result = encoding === "base64" ? range.text : range.text || "(no output in requested byte range)";
         return {
           content: [textBlock(result)],
           structuredContent: {
             result,
             output_id,
             mode: "bytes" as const,
+            encoding,
             start_byte: range.startByte,
             end_byte: range.endByte,
             returned_bytes: range.returnedBytes,

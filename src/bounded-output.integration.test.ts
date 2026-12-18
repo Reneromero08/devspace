@@ -351,6 +351,7 @@ try {
   const listed = await codex.listTools();
   const execSchema = listed.tools.find(t => t.name === "exec_command")!;
   assert.match(JSON.stringify(execSchema.outputSchema), /output_sha256/);
+  assert.match(JSON.stringify(listed.tools.find(t => t.name === "read_output")?.inputSchema), /base64/);
   assert.match(execSchema.description ?? "", /previous poll/);
   const opened = await call("open_workspace", { path: workspaceRoot });
   const workspace_id = String(opened.structuredContent?.workspace_id);
@@ -359,6 +360,10 @@ try {
   assert.match(resultText(invalid), /Invalid outputId/);
   console.log("DIRECT_MCP_SCHEMA:", execSchema.description);
   console.log("DIRECT_MCP_ERROR:", resultText(invalid));
+  const binary = await call("exec_command", { workspace_id, cmd: "printf '\\377\\376A\\n'" });
+  const binaryRead = await call("read_output", { workspace_id, output_id: binary.structuredContent?.output_id, encoding: "base64", max_bytes: 8 });
+  assert.equal(binaryRead.structuredContent?.encoding, "base64");
+  assert.deepEqual(Buffer.from(resultText(binaryRead), "base64"), Buffer.from([255, 254, 65, 10]));
   const expected = Array.from({ length: 1000 }, (_, i) => `LINE_${i} payload\n`).join("");
   const command = "awk 'BEGIN {for(i=0;i<1000;i++) printf \"LINE_%d payload\\n\",i}'";
   for (const exit of [0, 7]) {

@@ -14,14 +14,14 @@ export interface KillableProcess {
 interface ProcessTreeRuntime {
   platform: NodeJS.Platform;
   killGroup(pid: number, signal: NodeJS.Signals): void;
-  killWindowsTree(pid: number): boolean;
+  killWindowsTree(pid: number, force: boolean): boolean;
 }
 
 const defaultProcessTreeRuntime: ProcessTreeRuntime = {
   platform: process.platform,
   killGroup: (pid, signal) => process.kill(-pid, signal),
-  killWindowsTree: (pid) => {
-    const result = spawnSync("taskkill.exe", ["/pid", String(pid), "/T", "/F"], {
+  killWindowsTree: (pid, force) => {
+    const result = spawnSync("taskkill.exe", ["/pid", String(pid), "/T", ...(force ? ["/F"] : [])], {
       stdio: "ignore",
       windowsHide: true,
     });
@@ -66,7 +66,11 @@ export function terminateProcessTree(
   runtime: ProcessTreeRuntime = defaultProcessTreeRuntime,
 ): void {
   if (runtime.platform === "win32" && child.pid) {
-    if (runtime.killWindowsTree(child.pid)) return;
+    if (signal === "SIGINT") {
+      throw new Error("Windows pipe sessions do not support graceful Ctrl-C; use a terminal on a supported platform.");
+    }
+    if (runtime.killWindowsTree(child.pid, signal === "SIGKILL")) return;
+    if (signal !== "SIGKILL") return; // Do not silently escalate to forced termination.
   } else if (detached && child.pid) {
     try {
       runtime.killGroup(child.pid, signal);
@@ -79,4 +83,9 @@ export function terminateProcessTree(
   }
 
   child.kill(signal);
+}
+
+
+export function assertPtySupported(tty: boolean | undefined, platform = process.platform): void {
+  if (tty && platform === "win32") throw new Error("PTY execution is not supported on Windows; use tty=false.");
 }

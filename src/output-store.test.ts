@@ -383,3 +383,17 @@ assert.match(boundaryHits.matches[2]!.text, /^NEEDLE final/);
 assert.equal(store.search(boundaryRecord.outputId, "ws_a", "missing").matches.length, 0);
 assert.equal(store.search(boundaryRecord.outputId, "ws_a", "NEEDLE", 1).limited, true);
 boundaryCapture.finish();
+
+
+const binaryCapture = store.createProcessCapture("ws_a");
+const binary = Buffer.from([255, 254, 0, 128, 65, 10, 255]);
+binaryCapture.append(binary);
+const binaryRecord = binaryCapture.snapshot()!;
+const binaryFirst = store.readBytes(binaryRecord.outputId, "ws_a", 0, 4, "base64");
+assert.equal(binaryFirst.returnedBytes, 3);
+assert.equal(binaryFirst.text.length, 4);
+assert.equal(binaryFirst.nextByte, 3);
+const binaryRest = store.readBytes(binaryRecord.outputId, "ws_a", 3, 8, "base64");
+assert.deepEqual(Buffer.concat([Buffer.from(binaryFirst.text, "base64"), Buffer.from(binaryRest.text, "base64")]), binary);
+assert.equal(binaryRest.reachedEnd, true);
+binaryCapture.finish();

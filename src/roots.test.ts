@@ -55,3 +55,12 @@ test("Windows paths on another drive are outside allowed roots", { skip: process
     /Path is outside allowed roots/,
   );
 });
+
+
+test("dot-dot-prefixed filenames are not parent traversal", () => {
+  const root = resolve(home, "workspace");
+  for (const name of ["..notes.txt", "nested/..filename", "nested/name.."]) {
+    assert.equal(assertAllowedPath(resolve(root, name), [root]), resolve(root, name));
+  }
+  assert.throws(() => assertAllowedPath(resolve(root, "../outside"), [root]), /outside allowed roots/);
+});

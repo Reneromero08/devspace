@@ -507,6 +507,7 @@ export class OutputStore {
     workspaceId: string,
     startByte = 0,
     requestedBytes = DEFAULT_RETRIEVAL_BYTES,
+    encoding: "utf8" | "base64" = "utf8",
   ): OutputByteRange {
     if (!Number.isInteger(startByte) || startByte < 0) {
       throw new Error("startByte must be a non-negative integer.");
@@ -519,6 +520,18 @@ export class OutputStore {
     }
     const record = this.get(outputId, workspaceId);
     const base = Math.min(startByte, record.storedBytes);
+    if (encoding === "base64") {
+      // Bound encoded response bytes, not just the underlying raw slice.
+      const rawBudget = Math.floor(requestedBytes / 4) * 3;
+      if (rawBudget < 1) throw new Error("Base64 retrieval requires maxBytes >= 4.");
+      const raw = this.readSlice(record, base, Math.min(rawBudget, record.storedBytes - base));
+      const endByte = base + raw.length;
+      const reachedEnd = endByte === record.storedBytes;
+      const complete = record.storedComplete && base === 0 && reachedEnd;
+      return { record, text: raw.toString("base64"), startByte: base, endByte,
+        returnedBytes: raw.length, nextByte: reachedEnd ? undefined : endByte,
+        reachedEnd, limited: !complete, complete };
+    }
     const descriptor = openSync(this.logPath(record.outputId), constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
     let stored: Buffer;
     try {

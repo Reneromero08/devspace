@@ -30,9 +30,8 @@ export function isPathInsideRoot(path: string, root: string): boolean {
   return (
     relationship === "" ||
     (!isAbsolute(relationship) &&
-      !relationship.startsWith("..") &&
       relationship !== ".." &&
-      !relationship.includes(`..${sep}`))
+      !relationship.startsWith(`..${sep}`))
   );
 }
 
