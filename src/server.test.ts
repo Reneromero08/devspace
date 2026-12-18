@@ -1419,6 +1419,7 @@ async function fixture(
   const loadedConfig = loadConfig(writeTestDevspaceConfig(join(root, ".config"), {
     server: { port: 1 },
     workspaces: { allowedRoots: [root], worktreeRoot: join(root, ".worktrees") },
+    storage: { stateDir },
     skills: { agentDir },
     subagents: {
       enabled: options.localAgentProviders !== undefined,

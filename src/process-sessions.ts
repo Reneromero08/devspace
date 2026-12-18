@@ -66,7 +66,7 @@ export interface ProcessSnapshot {
 
 interface ManagedProcess {
   write(data: string): void;
-  kill(signal?: NodeJS.Signals): void;
+  kill(signal?: NodeJS.Signals): boolean;
   resize?(columns: number, rows: number): void;
 }
 
@@ -393,20 +393,24 @@ export class ProcessSessionManager {
     return snapshot;
   }
 
-  terminate(workspaceId: string, sessionId: number): void {
+  terminate(workspaceId: string, sessionId: number): boolean {
     const session = this.getOwnedSession(workspaceId, sessionId);
 
-    if (session.running) session.process?.kill("SIGTERM");
+    if (!session.running) return true;
+    return session.process?.kill("SIGTERM") ?? false;
   }
 
   shutdown(): void {
-    for (const session of this.sessions.values()) {
+    for (const [id, session] of this.sessions) {
       if (session.cleanupTimer) clearTimeout(session.cleanupTimer);
 
-      if (session.running) session.process?.kill("SIGTERM");
+      if (session.running) {
+        // Keep ownership of a running session if the platform refuses graceful termination.
+        session.process?.kill("SIGTERM");
+      } else {
+        this.sessions.delete(id);
+      }
     }
-
-    this.sessions.clear();
   }
 
   private async waitForExit(session: ProcessSession, yieldTimeMs: number): Promise<void> {
@@ -504,7 +508,7 @@ export class ProcessSessionManager {
 
     session.process = {
       write: (data) => pty.write(data),
-      kill: (signal) => pty.kill(signal),
+      kill: (signal) => { pty.kill(signal); return true; },
       resize: (columns, rows) => pty.resize(columns, rows),
     };
     pty.onData((data) => this.append(session, data));

@@ -64,25 +64,26 @@ export function terminateProcessTree(
   signal: NodeJS.Signals,
   detached: boolean,
   runtime: ProcessTreeRuntime = defaultProcessTreeRuntime,
-): void {
+): boolean {
   if (runtime.platform === "win32" && child.pid) {
     if (signal === "SIGINT") {
       throw new Error("Windows pipe sessions do not support graceful Ctrl-C; use a terminal on a supported platform.");
     }
-    if (runtime.killWindowsTree(child.pid, signal === "SIGKILL")) return;
-    if (signal !== "SIGKILL") return; // Do not silently escalate to forced termination.
+    if (runtime.killWindowsTree(child.pid, signal === "SIGKILL")) return true;
+    if (signal !== "SIGKILL") return false; // Do not silently escalate to forced termination.
+    throw new Error("Windows process tree termination failed; forced fallback could not be confirmed.");
   } else if (detached && child.pid) {
     try {
       runtime.killGroup(child.pid, signal);
 
-      return;
+      return true;
     } catch (error) {
       // SAFETY: The surrounding checks or construction already match this type.
-      if ((error as NodeJS.ErrnoException).code === "ESRCH") return;
+      if ((error as NodeJS.ErrnoException).code === "ESRCH") return true;
     }
   }
 
-  child.kill(signal);
+  return child.kill(signal);
 }
 
 

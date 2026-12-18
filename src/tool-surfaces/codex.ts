@@ -181,13 +181,16 @@ function registerApplyPatchTool(context: ToolRegistrationContext): void {
 
 function registerCodexProcessTools(context: ToolRegistrationContext): void {
   const { server, config, workspaces, processSessions } = context;
+  const windowsPtyNotice = process.platform === "win32"
+    ? " On Windows, tty=true and Ctrl-C are not supported."
+    : "";
 
   server.registerTool(
     "exec_command",
     {
       title: "Execute command",
       description:
-        "Run a shell command in a workspace with the user's local permissions. Returns the result when it exits during the yield window, otherwise returns a session_id for write_stdin. Output metadata describes cumulative command output; preview contains only output since the previous poll.",
+        `Run a shell command in a workspace with the user's local permissions. Returns the result when it exits during the yield window, otherwise returns a session_id for write_stdin. Output metadata describes cumulative command output; preview contains only output since the previous poll.${windowsPtyNotice}`,
       inputSchema: {
         workspace_id: z.string().describe(workspaceIdDescription),
         cmd: z.string().min(1).describe("Shell command to execute."),
@@ -195,7 +198,7 @@ function registerCodexProcessTools(context: ToolRegistrationContext): void {
           .boolean()
           .optional()
           .describe(
-            "Allocate a pseudo-terminal for interactive commands. Defaults to false.",
+            `Allocate a pseudo-terminal for interactive commands. Defaults to false.${windowsPtyNotice}`,
           ),
         columns: z
           .number()
@@ -295,7 +298,7 @@ function registerCodexProcessTools(context: ToolRegistrationContext): void {
     {
       title: "Write to process",
       description:
-        "Poll or write characters to a process returned by exec_command. Omit chars or pass an empty string to poll. Pass \\u0003 to send Ctrl-C. Output metadata describes cumulative command output; preview contains only output since the previous poll.",
+        `Poll or write characters to a process returned by exec_command. Omit chars or pass an empty string to poll. Pass \\u0003 to send Ctrl-C. Output metadata describes cumulative command output; preview contains only output since the previous poll.${windowsPtyNotice}`,
       inputSchema: {
         workspace_id: z
           .string()

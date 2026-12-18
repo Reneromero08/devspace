@@ -32,6 +32,7 @@ const CODE_TTL_MS = 5 * 60 * 1000;
 const MAX_PENDING_CODES = 1024;
 const OWNER_FAILURE_WINDOW_MS = 60_000;
 const MAX_OWNER_FAILURES = 10;
+const MAX_GLOBAL_OWNER_FAILURES = 50;
 
 function randomToken(): string {
   return randomBytes(32).toString("base64url");
@@ -122,8 +123,9 @@ function requestedScopesAllowed(requested: string[], supported: string[]): boole
 
 export class SingleUserOAuthProvider implements OAuthServerProvider {
   readonly clientsStore: OAuthRegisteredClientsStore;
-  private ownerFailures = 0;
-  private ownerWindowStart = 0;
+  private ownerFailures = new Map<string, { count: number; windowStart: number }>();
+  private ownerGlobalFailures = 0;
+  private ownerGlobalWindowStart = 0;
   private readonly codes = new Map<string, AuthorizationCodeRecord>();
   private readonly oauthStore: SqliteOAuthStore;
   private readonly resourceServerUrl: URL;
@@ -175,19 +177,40 @@ export class SingleUserOAuthProvider implements OAuthServerProvider {
     }
 
     const now = Date.now();
-    if (now - this.ownerWindowStart >= OWNER_FAILURE_WINDOW_MS || now < this.ownerWindowStart) {
-      this.ownerWindowStart = now;
-      this.ownerFailures = 0;
+    const source = res.req.socket?.remoteAddress ?? "unknown";
+    for (const [key, state] of this.ownerFailures) {
+      if (now - state.windowStart >= OWNER_FAILURE_WINDOW_MS || now < state.windowStart) {
+        this.ownerFailures.delete(key);
+      }
     }
-    if (this.ownerFailures >= MAX_OWNER_FAILURES) {
-      res.setHeader("Retry-After", String(Math.max(1, Math.ceil((this.ownerWindowStart + OWNER_FAILURE_WINDOW_MS - now) / 1000))));
+    if (this.ownerFailures.size > 256) {
+      const oldest = this.ownerFailures.keys().next().value;
+      if (oldest !== undefined) this.ownerFailures.delete(oldest);
+    }
+    if (now - this.ownerGlobalWindowStart >= OWNER_FAILURE_WINDOW_MS || now < this.ownerGlobalWindowStart) {
+      this.ownerGlobalWindowStart = now;
+      this.ownerGlobalFailures = 0;
+    }
+    const sourceState = this.ownerFailures.get(source);
+    const retryAfter = Math.max(1, Math.ceil((
+      Math.max(
+        sourceState ? sourceState.windowStart + OWNER_FAILURE_WINDOW_MS : 0,
+        this.ownerGlobalWindowStart + OWNER_FAILURE_WINDOW_MS,
+      ) - now
+    ) / 1000));
+    if ((sourceState?.count ?? 0) >= MAX_OWNER_FAILURES || this.ownerGlobalFailures >= MAX_GLOBAL_OWNER_FAILURES) {
+      res.setHeader("Retry-After", String(retryAfter));
       res.status(429).send("Too many authorization attempts. Try again later.");
       return;
     }
     const providedToken = typeof res.req.body?.owner_token === "string" ? res.req.body.owner_token : "";
 
     if (!safeEquals(providedToken, this.config.ownerToken)) {
-      this.ownerFailures++;
+      const current = sourceState ?? { count: 0, windowStart: now };
+      current.count += 1;
+      current.windowStart = current.count === 1 ? now : current.windowStart;
+      this.ownerFailures.set(source, current);
+      this.ownerGlobalFailures += 1;
       res.status(401).setHeader("Content-Type", "text/html; charset=utf-8");
       res.send(
         formHtml({
@@ -202,7 +225,7 @@ export class SingleUserOAuthProvider implements OAuthServerProvider {
       return;
     }
 
-    this.ownerFailures = 0;
+    this.ownerFailures.delete(source);
     if (this.codes.size >= MAX_PENDING_CODES) {
       res.status(429).send("Too many pending authorization codes. Try again later.");
       return;

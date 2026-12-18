@@ -34,6 +34,7 @@ export const MAX_RETRIEVAL_LINES = 200;
 export const MAX_SEARCH_MATCHES = 50;
 const OUTPUT_ID_PATTERN = /^out_[A-Za-z0-9_-]{32}$/;
 const PI_BASH_NAME_PATTERN = /^pi-bash-[0-9a-f]{16}\.log$/;
+const ORPHAN_RECONCILE_INTERVAL_MS = 60_000;
 
 export interface StoredOutputRecord {
   schemaVersion: "devspace.output.v1";
@@ -71,6 +72,7 @@ export interface OutputByteRange {
   startByte: number;
   endByte: number;
   returnedBytes: number;
+  renderedBytes?: number;
   nextByte?: number;
   reachedEnd: boolean;
   limited: boolean;
@@ -82,6 +84,7 @@ export interface OutputSearchMatch {
   text: string;
   matchByte?: number;
   shortened?: boolean;
+  matchTruncated?: boolean;
 }
 
 export interface OutputSearchResult {
@@ -203,9 +206,14 @@ function writeAll(descriptor: number, buffer: Buffer): void {
 // SQLite holds an OS-backed writer lock until process exit, including crashes.
  // Keep one shared accounting state per canonical directory within this process.
 interface OutputDirectoryOwner {
+  canonical: string;
   lock: SqliteDatabase;
   bytes: number;
   maxTotalBytes: number;
+  references: number;
+  activeCaptures: Map<string, () => StoredOutputRecord>;
+  lastOrphanReconcileAt: number;
+  closed: boolean;
 }
 const directoryOwners = new Map<string, OutputDirectoryOwner>();
 
@@ -214,11 +222,11 @@ export class OutputStore {
   private readonly owner: OutputDirectoryOwner;
   private get accountedBytes(): number { return this.owner.bytes; }
   private set accountedBytes(value: number) { this.owner.bytes = value; }
-  private readonly activeCaptures = new Map<string, () => StoredOutputRecord>();
   private readonly clock: () => Date;
   private readonly retentionMs: number;
   private readonly maxStoredBytes: number;
   private readonly maxTotalBytes: number;
+  private closed = false;
 
   constructor(options: OutputStoreOptions) {
     this.root = resolve(options.root);
@@ -238,6 +246,7 @@ export class OutputStore {
       if (existing.maxTotalBytes !== this.maxTotalBytes) {
         throw new Error("Output directory already has a different quota.");
       }
+      existing.references += 1;
       this.owner = existing;
       return;
     }
@@ -250,9 +259,19 @@ export class OutputStore {
       lock.close();
       throw new Error("Output directory is already owned or cannot be locked.", { cause: error });
     }
-    this.owner = { lock, bytes: 0, maxTotalBytes: this.maxTotalBytes };
+    this.owner = {
+      canonical,
+      lock,
+      bytes: 0,
+      maxTotalBytes: this.maxTotalBytes,
+      references: 1,
+      activeCaptures: new Map(),
+      lastOrphanReconcileAt: this.clock().getTime(),
+      closed: false,
+    };
     try {
       this.reconcileAbandonedFiles();
+      this.owner.lastOrphanReconcileAt = this.clock().getTime();
       this.cleanupExpired();
       this.accountedBytes = this.currentStoredBytes();
       directoryOwners.set(canonical, this.owner);
@@ -260,6 +279,21 @@ export class OutputStore {
       lock.close();
       throw error;
     }
+  }
+
+  /** Release this store's reference to the shared directory owner. */
+  close(): void {
+    if (this.closed) return;
+    this.closed = true;
+    this.owner.references = Math.max(0, this.owner.references - 1);
+    this.releaseOwnerIfIdle(this.owner);
+  }
+
+  private releaseOwnerIfIdle(owner: OutputDirectoryOwner): void {
+    if (owner.references > 0 || owner.activeCaptures.size > 0 || owner.closed) return;
+    owner.closed = true;
+    directoryOwners.delete(owner.canonical);
+    try { owner.lock.close(); } catch { /* already closed */ }
   }
 
   /** Capture merged process output incrementally, before any preview truncation. */
@@ -288,15 +322,16 @@ export class OutputStore {
       return record;
     };
 
+    const owner = this.owner;
     return {
-      finish: () => { try { if (allocated) snapshot(); } finally { this.activeCaptures.delete(outputId); rmSync(ownerPath, { force: true }); } },
+      finish: () => { try { if (allocated) snapshot(); } finally { owner.activeCaptures.delete(outputId); rmSync(ownerPath, { force: true }); this.releaseOwnerIfIdle(owner); } },
       append: (output: string | Buffer) => {
         if (!output) return;
         if (!allocated) {
           writePrivateFile(ownerPath, "");
           writePrivateFile(path, "");
           allocated = true;
-          this.activeCaptures.set(outputId, snapshot);
+          this.owner.activeCaptures.set(outputId, snapshot);
         }
         const chunk = typeof output === "string" ? Buffer.from(output, "utf8") : output;
         const capacity = storedBytes === bytes ? Math.max(0, Math.min(
@@ -421,12 +456,12 @@ export class OutputStore {
 
   get(outputId: string, workspaceId: string): StoredOutputRecord {
     validateOutputId(outputId);
-    const record = this.activeCaptures.get(outputId)?.() ?? this.readRecord(outputId);
+    const record = this.owner.activeCaptures.get(outputId)?.() ?? this.readRecord(outputId);
     if (record.outputId !== outputId) throw new Error("Stored output metadata mismatch.");
     if (record.workspaceId !== workspaceId) {
       throw new Error("Output does not belong to this workspace.");
     }
-    if (!this.activeCaptures.has(outputId) && new Date(record.expiresAt).getTime() <= this.clock().getTime()) {
+    if (!this.owner.activeCaptures.has(outputId) && new Date(record.expiresAt).getTime() <= this.clock().getTime()) {
       this.remove(outputId);
       throw new Error("Output has expired.");
     }
@@ -528,8 +563,9 @@ export class OutputStore {
       const endByte = base + raw.length;
       const reachedEnd = endByte === record.storedBytes;
       const complete = record.storedComplete && base === 0 && reachedEnd;
-      return { record, text: raw.toString("base64"), startByte: base, endByte,
-        returnedBytes: raw.length, nextByte: reachedEnd ? undefined : endByte,
+      const text = raw.toString("base64");
+      return { record, text, startByte: base, endByte,
+        returnedBytes: raw.length, renderedBytes: Buffer.byteLength(text), nextByte: reachedEnd ? undefined : endByte,
         reachedEnd, limited: !complete, complete };
     }
     const descriptor = openSync(this.logPath(record.outputId), constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
@@ -558,19 +594,25 @@ export class OutputStore {
         actualStart + utf8SequenceLength(stored[actualStart]),
       );
     }
-    const returned = stored.subarray(actualStart, endByte);
-    const reachedEnd = base + endByte >= record.storedBytes;
+    let returned = stored.subarray(actualStart, endByte);
+    while (returned.length > 0 && Buffer.byteLength(returned.toString("utf8")) > requestedBytes) {
+      returned = returned.subarray(0, returned.length - 1);
+    }
+    const text = returned.toString("utf8");
+    const finalEnd = actualStart + returned.length;
+    const reachedEnd = base + finalEnd >= record.storedBytes;
     const complete =
       record.storedComplete &&
       base + actualStart === 0 &&
       reachedEnd;
     return {
       record,
-      text: returned.toString("utf8"),
+      text,
       startByte: base + actualStart,
-      endByte: base + endByte,
+      endByte: base + finalEnd,
       returnedBytes: returned.length,
-      nextByte: reachedEnd ? undefined : base + endByte,
+      renderedBytes: Buffer.byteLength(text),
+      nextByte: reachedEnd ? undefined : base + finalEnd,
       reachedEnd,
       limited: !complete,
       complete,
@@ -620,9 +662,72 @@ export class OutputStore {
         let excerpt = bytes.toString("utf8");
         while (Buffer.byteLength(excerpt) > remaining) excerpt = Array.from(excerpt).slice(0, -1).join("");
         if (!excerpt) { limited = true; break; }
-        matches.push({ line: number, text: excerpt, ...(shortened ? { matchByte: match - line.start, shortened } : {}) });
+        const matchTruncated = Buffer.from(excerpt).indexOf(needle) < 0;
+        matches.push({
+          line: number,
+          text: excerpt,
+          ...(shortened ? { matchByte: match - line.start, shortened } : {}),
+          ...(matchTruncated ? { matchTruncated: true } : {}),
+        });
         returnedBytes += Buffer.byteLength(prefix + excerpt) + (matches.length > 1 ? 1 : 0);
-        if (shortened) limited = true;
+        if (shortened || matchTruncated) limited = true;
+      }
+    } finally { closeSync(fd); }
+    return { record, query, matches, returnedBytes, limited };
+  }
+
+  async searchAsync(
+    outputId: string,
+    workspaceId: string,
+    query: string,
+    requestedMatches = DEFAULT_SEARCH_MATCHES,
+    requestedBytes = DEFAULT_SEARCH_BYTES,
+  ): Promise<OutputSearchResult> {
+    if (query.length < 1 || query.length > 256) {
+      throw new Error("query must contain between 1 and 256 characters.");
+    }
+    if (!Number.isInteger(requestedMatches) || requestedMatches < 1) {
+      throw new Error("maxMatches must be a positive integer.");
+    }
+    if (requestedMatches > MAX_SEARCH_MATCHES) {
+      throw new Error(`maxMatches cannot exceed ${MAX_SEARCH_MATCHES}.`);
+    }
+    if (!Number.isInteger(requestedBytes) || requestedBytes < 1) {
+      throw new Error("maxBytes must be a positive integer.");
+    }
+    if (requestedBytes > MAX_RETRIEVAL_BYTES) {
+      throw new Error(`maxBytes cannot exceed ${MAX_RETRIEVAL_BYTES}.`);
+    }
+    const record = this.get(outputId, workspaceId);
+    const matches: OutputSearchMatch[] = [];
+    let returnedBytes = 0;
+    let limited = !record.storedComplete;
+    const needle = Buffer.from(query);
+    let number = 0;
+    const fd = openSync(this.logPath(record.outputId), constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+    try {
+      for await (const line of this.matchingLineRangesAsync(fd, record.storedBytes, needle)) {
+        number = line.number;
+        const match = line.match;
+        if (match < 0) continue;
+        const prefix = `${number}:`;
+        const remaining = requestedBytes - returnedBytes - (matches.length ? 1 : 0) - Buffer.byteLength(prefix);
+        if (matches.length >= requestedMatches || remaining < 1) { limited = true; break; }
+        const shortened = line.end - line.start > remaining;
+        const start = shortened ? match : line.start;
+        const bytes = this.readDescriptorSlice(fd, start, Math.min(remaining, line.end - start));
+        let excerpt = bytes.toString("utf8");
+        while (Buffer.byteLength(excerpt) > remaining) excerpt = Array.from(excerpt).slice(0, -1).join("");
+        if (!excerpt) { limited = true; break; }
+        const matchTruncated = Buffer.from(excerpt).indexOf(needle) < 0;
+        matches.push({
+          line: number,
+          text: excerpt,
+          ...(shortened ? { matchByte: match - line.start, shortened } : {}),
+          ...(matchTruncated ? { matchTruncated: true } : {}),
+        });
+        returnedBytes += Buffer.byteLength(prefix + excerpt) + (matches.length > 1 ? 1 : 0);
+        if (shortened || matchTruncated) limited = true;
       }
     } finally { closeSync(fd); }
     return { record, query, matches, returnedBytes, limited };
@@ -654,7 +759,25 @@ export class OutputStore {
       "\n... DevSpace bounded preview; use read_output or search_output ...\n",
       "utf8",
     );
-    if (maxBytes < marker.length) return { text: "", bytes: 0, lines: 0, ranges: [] };
+    if (maxBytes < marker.length) {
+      let end = Math.min(stored.length, maxBytes);
+      while (end > 0) {
+        const candidate = stored.subarray(0, end);
+        const text = candidate.toString("utf8");
+        if (Buffer.byteLength(text) <= maxBytes) {
+          return {
+            text,
+            bytes: Buffer.byteLength(text),
+            lines: lineCount(text),
+            ranges: end > 0
+              ? [{ kind: "head", startByte, endByte: startByte + end }]
+              : [],
+          };
+        }
+        end -= 1;
+      }
+      return { text: "", bytes: 0, lines: 0, ranges: [] };
+    }
     const available = Math.max(0, maxBytes - marker.length);
     const headBudget = Math.ceil(available / 2);
     const tailBudget = available - headBudget;
@@ -728,11 +851,15 @@ export class OutputStore {
 
   cleanupExpired(): void {
     const now = this.clock().getTime();
+    if (now - this.owner.lastOrphanReconcileAt >= ORPHAN_RECONCILE_INTERVAL_MS || now < this.owner.lastOrphanReconcileAt) {
+      this.reconcileAbandonedFiles();
+      this.owner.lastOrphanReconcileAt = now;
+    }
     const names = readdirSync(this.root);
     for (const name of names) {
       if (!name.endsWith(".json")) continue;
       const outputId = name.slice(0, -5);
-      if (!OUTPUT_ID_PATTERN.test(outputId) || this.activeCaptures.has(outputId) || names.some(name => {
+      if (!OUTPUT_ID_PATTERN.test(outputId) || this.owner.activeCaptures.has(outputId) || names.some(name => {
         if (!name.startsWith(`${outputId}.owner.`)) return false;
         const pid = Number(name.slice(outputId.length + 7));
         if (!Number.isSafeInteger(pid) || pid <= 0) return false;
@@ -838,6 +965,42 @@ export class OutputStore {
         cursor = end + 1;
       }
       offset += chunk.length;
+    }
+    if (start < length && match >= 0) yield { start, end: length, number, match };
+  }
+
+  private async *matchingLineRangesAsync(fd: number, length: number, needle: Buffer):
+    AsyncGenerator<{ start: number; end: number; number: number; match: number }> {
+    let start = 0;
+    let number = 1;
+    let match = -1;
+    let overlap = Buffer.alloc(0);
+    let chunks = 0;
+    for (let offset = 0; offset < length;) {
+      const chunk = this.readDescriptorSlice(fd, offset, Math.min(65536, length - offset));
+      if (!chunk.length) break;
+      let cursor = 0;
+      while (cursor < chunk.length) {
+        const newline = chunk.indexOf(10, cursor);
+        const end = newline < 0 ? chunk.length : newline;
+        const part = chunk.subarray(cursor, end);
+        if (match < 0) {
+          const candidate = overlap.length ? Buffer.concat([overlap, part]) : part;
+          const found = candidate.indexOf(needle);
+          if (found >= 0) match = offset + cursor - overlap.length + found;
+          overlap = Buffer.from(candidate.subarray(Math.max(0, candidate.length - (needle.length - 1))));
+        }
+        if (newline < 0) break;
+        if (match >= 0) yield { start, end: offset + end, number, match };
+        start = offset + end + 1;
+        number++;
+        match = -1;
+        overlap = Buffer.alloc(0);
+        cursor = end + 1;
+      }
+      offset += chunk.length;
+      chunks++;
+      if (chunks % 4 === 0) await new Promise<void>((resolve) => setImmediate(resolve));
     }
     if (start < length && match >= 0) yield { start, end: length, number, match };
   }

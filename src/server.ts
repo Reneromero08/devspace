@@ -820,6 +820,7 @@ function registerMcpSurface(
         start_byte: z.number().int().nonnegative().optional(),
         end_byte: z.number().int().nonnegative().optional(),
         returned_bytes: z.number().int().nonnegative(),
+        rendered_bytes: z.number().int().nonnegative().optional(),
         next_line: z.number().int().positive().optional(),
         line_exceeds_budget: z.boolean().optional(),
         next_byte: z.number().int().nonnegative().optional(),
@@ -865,6 +866,7 @@ function registerMcpSurface(
             start_byte: range.startByte,
             end_byte: range.endByte,
             returned_bytes: range.returnedBytes,
+            rendered_bytes: range.renderedBytes,
             next_byte: range.nextByte,
             reached_end: range.reachedEnd,
             limited: range.limited,
@@ -896,6 +898,7 @@ function registerMcpSurface(
           end_line: range.endLine,
           returned_lines: range.returnedLines,
           returned_bytes: range.returnedBytes,
+          rendered_bytes: Buffer.byteLength(result),
           next_line: range.nextLine,
           next_byte: range.nextByte,
           line_exceeds_budget: range.lineExceedsBudget,
@@ -934,7 +937,7 @@ function registerMcpSurface(
         output_id: z.string(),
         query: z.string(),
         match_count: z.number().int().nonnegative(),
-        matches: z.array(z.object({ line: z.number(), text: z.string(), match_byte: z.number().optional(), shortened: z.boolean().optional() })).optional(),
+        matches: z.array(z.object({ line: z.number(), text: z.string(), match_byte: z.number().optional(), shortened: z.boolean().optional(), match_truncated: z.boolean().optional() })).optional(),
         returned_bytes: z.number().int().nonnegative(),
         limited: z.boolean(),
         output_stored_completely: z.boolean(),
@@ -955,7 +958,7 @@ function registerMcpSurface(
       max_bytes = DEFAULT_SEARCH_BYTES,
     }) => {
       await workspaces.getWorkspace(workspace_id);
-      const search = outputStore.search(
+      const search = await outputStore.searchAsync(
         output_id,
         workspace_id,
         query,
@@ -972,7 +975,7 @@ function registerMcpSurface(
           output_id,
           query,
           match_count: search.matches.length,
-          matches: search.matches.map(m => ({ line: m.line, text: m.text, match_byte: m.matchByte, shortened: m.shortened })),
+          matches: search.matches.map(m => ({ line: m.line, text: m.text, match_byte: m.matchByte, shortened: m.shortened, match_truncated: m.matchTruncated })),
           returned_bytes: search.returnedBytes,
           limited: search.limited,
           output_stored_completely: search.record.storedComplete,
@@ -1585,6 +1588,7 @@ export function createServer(
         await toolActivities.waitForIdle();
         workspaceActivity.close();
         processSessions.shutdown();
+        outputStore.close();
         oauthProvider.close();
         workspaceStore.close?.();
       })();
