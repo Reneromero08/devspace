@@ -245,3 +245,57 @@ function hashToken(token: string): string {
 function setNowSeconds(seconds: number): void {
   Date.now = () => seconds * 1000;
 }
+
+
+test("revocation is restricted to the issuing client", async t => {
+  const provider = new SingleUserOAuthProvider(baseConfig, serverUrl, await fixture(t));
+  try {
+    const { client, tokens } = await issueInitialTokens(provider);
+    const other = await provider.clientsStore.registerClient?.({ redirect_uris: [redirectUri] });
+    assert.ok(other);
+    await provider.revokeToken(other, { token: tokens.access_token });
+    await provider.revokeToken(other, { token: tokens.refresh_token });
+    assert.equal((await provider.verifyAccessToken(tokens.access_token)).clientId, client.client_id);
+    const rotated = await provider.exchangeRefreshToken(client, tokens.refresh_token);
+    await provider.revokeToken(client, { token: rotated.access_token });
+    await assert.rejects(provider.verifyAccessToken(rotated.access_token));
+    await provider.revokeToken(client, { token: rotated.refresh_token! });
+    await assert.rejects(provider.exchangeRefreshToken(client, rotated.refresh_token!), InvalidGrantError);
+  } finally { provider.close(); }
+});
+
+test("authorization prunes expired codes and bounds owner password attempts", async t => {
+  const provider = new SingleUserOAuthProvider(baseConfig, serverUrl, await fixture(t));
+  try {
+    const client = await provider.clientsStore.registerClient?.({ redirect_uris: [redirectUri] });
+    assert.ok(client);
+    const params = { redirectUri, codeChallenge: "challenge", scopes: ["devspace"], resource };
+    setNowSeconds(2_000_000_000);
+    provider["codes"].set("expired", { clientId: client.client_id, params, expiresAtMs: Date.now() });
+    const headers = new Map<string, string>();
+    let status = 0;
+    const response = {
+      req: { method: "POST", body: { owner_token: "wrong" } },
+      setHeader(name: string, value: string) { headers.set(name, value); return this; },
+      status(code: number) { status = code; return this; },
+      send() { return this; },
+      redirect(code: number) { status = code; return this; },
+    };
+    const res = response as unknown as import("express").Response;
+    for (let i = 0; i < 10; i++) {
+      await provider.authorize(client, params, res);
+      assert.equal(status, 401);
+    }
+    assert.equal(provider["codes"].has("expired"), false);
+    await provider.authorize(client, params, res);
+    assert.equal(status, 429);
+    assert.equal(headers.get("Retry-After"), "60");
+    assert.equal(headers.get("Cache-Control"), "no-store");
+    assert.equal(headers.get("X-Frame-Options"), "DENY");
+    setNowSeconds(2_000_000_061);
+    response.req.body.owner_token = baseConfig.ownerToken;
+    await provider.authorize(client, params, res);
+    assert.equal(status, 302);
+    assert.equal(provider["codes"].size, 1);
+  } finally { provider.close(); }
+});

@@ -29,6 +29,9 @@ interface AuthorizationCodeRecord {
 }
 
 const CODE_TTL_MS = 5 * 60 * 1000;
+const MAX_PENDING_CODES = 1024;
+const OWNER_FAILURE_WINDOW_MS = 60_000;
+const MAX_OWNER_FAILURES = 10;
 
 function randomToken(): string {
   return randomBytes(32).toString("base64url");
@@ -119,6 +122,8 @@ function requestedScopesAllowed(requested: string[], supported: string[]): boole
 
 export class SingleUserOAuthProvider implements OAuthServerProvider {
   readonly clientsStore: OAuthRegisteredClientsStore;
+  private ownerFailures = 0;
+  private ownerWindowStart = 0;
   private readonly codes = new Map<string, AuthorizationCodeRecord>();
   private readonly oauthStore: SqliteOAuthStore;
   private readonly resourceServerUrl: URL;
@@ -142,6 +147,11 @@ export class SingleUserOAuthProvider implements OAuthServerProvider {
     params: AuthorizationParams,
     res: Response,
   ): Promise<void> {
+    res.setHeader("Cache-Control", "no-store");
+    res.setHeader("Content-Security-Policy", "frame-ancestors 'none'; form-action 'self'; base-uri 'none'");
+    res.setHeader("X-Frame-Options", "DENY");
+    res.setHeader("Referrer-Policy", "no-referrer");
+    this.pruneCodes();
     if (!params.resource || !this.isResourceAllowed(params.resource)) {
       throw new InvalidRequestError("Invalid or missing OAuth resource");
     }
@@ -164,9 +174,20 @@ export class SingleUserOAuthProvider implements OAuthServerProvider {
       return;
     }
 
-    const providedToken = String(res.req.body?.owner_token ?? "");
+    const now = Date.now();
+    if (now - this.ownerWindowStart >= OWNER_FAILURE_WINDOW_MS || now < this.ownerWindowStart) {
+      this.ownerWindowStart = now;
+      this.ownerFailures = 0;
+    }
+    if (this.ownerFailures >= MAX_OWNER_FAILURES) {
+      res.setHeader("Retry-After", String(Math.max(1, Math.ceil((this.ownerWindowStart + OWNER_FAILURE_WINDOW_MS - now) / 1000))));
+      res.status(429).send("Too many authorization attempts. Try again later.");
+      return;
+    }
+    const providedToken = typeof res.req.body?.owner_token === "string" ? res.req.body.owner_token : "";
 
     if (!safeEquals(providedToken, this.config.ownerToken)) {
+      this.ownerFailures++;
       res.status(401).setHeader("Content-Type", "text/html; charset=utf-8");
       res.send(
         formHtml({
@@ -181,6 +202,11 @@ export class SingleUserOAuthProvider implements OAuthServerProvider {
       return;
     }
 
+    this.ownerFailures = 0;
+    if (this.codes.size >= MAX_PENDING_CODES) {
+      res.status(429).send("Too many pending authorization codes. Try again later.");
+      return;
+    }
     const code = `code-${randomUUID()}`;
     this.codes.set(code, {
       clientId: client.client_id,
@@ -279,10 +305,14 @@ export class SingleUserOAuthProvider implements OAuthServerProvider {
     };
   }
 
-  async revokeToken(_client: OAuthClientInformationFull, request: OAuthTokenRevocationRequest): Promise<void> {
+  async revokeToken(client: OAuthClientInformationFull, request: OAuthTokenRevocationRequest): Promise<void> {
     const hashed = hashToken(request.token);
-    this.oauthStore.deleteAccessToken(hashed);
-    this.oauthStore.deleteRefreshToken(hashed);
+    if (this.oauthStore.getAccessToken(hashed)?.clientId === client.client_id) {
+      this.oauthStore.deleteAccessToken(hashed);
+    }
+    if (this.oauthStore.getRefreshToken(hashed)?.clientId === client.client_id) {
+      this.oauthStore.deleteRefreshToken(hashed);
+    }
   }
 
   close(): void {
@@ -296,10 +326,18 @@ export class SingleUserOAuthProvider implements OAuthServerProvider {
     }) || this.allowedResourceUrls.has(resourceUrlFromServerUrl(resource).href);
   }
 
+  private pruneCodes(): void {
+    const now = Date.now();
+    for (const [code, record] of this.codes) {
+      if (record.expiresAtMs <= now) this.codes.delete(code);
+    }
+  }
+
   private validCodeRecord(
     client: OAuthClientInformationFull,
     authorizationCode: string,
   ): AuthorizationCodeRecord {
+    this.pruneCodes();
     const record = this.codes.get(authorizationCode);
 
     if (!record || record.clientId !== client.client_id || record.expiresAtMs < Date.now()) {
